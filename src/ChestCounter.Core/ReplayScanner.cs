@@ -118,9 +118,7 @@ public sealed class ReplayScanner
                 var reader = new ChestScanReader();
                 using var stream = new FileStream(work.FilePath, FileMode.Open, FileAccess.Read,
                     FileShare.ReadWrite | FileShare.Delete);
-                var replay = reader.ReadReplay(stream);
-
-                if (reader.IsPartialReplay || replay.Info?.IsLive == true)
+                if (stream.Length < 64)
                 {
                     bool recent = nowUtc - work.LastWriteUtc <= ActiveReplayThreshold;
                     item = new ScanItem(
@@ -128,28 +126,41 @@ public sealed class ReplayScanner
                         recent ? OutcomeKind.ActiveRecording : OutcomeKind.AbandonedIncomplete,
                         null, null);
                 }
-                else if (string.IsNullOrWhiteSpace(replay.GameData?.CurrentPlaylist))
-                    throw new InvalidDataException("O replay não identificou o modo da partida.");
-                else if (!IsCountedPlaylist(replay.GameData?.CurrentPlaylist))
-                {
-                    var skippedCounts = new MatchChestCounts
-                    {
-                        MatchId = replay.GameData?.GameSessionId ?? "",
-                        Playlist = replay.GameData?.CurrentPlaylist ?? "",
-                    };
-                    item = new ScanItem(
-                        work.Index, work.FilePath, work.Key, work.LastWriteUtc,
-                        OutcomeKind.SkippedMode, skippedCounts, null);
-                }
                 else
                 {
-                    var counts = reader.Classify(replay);
-                    if (string.IsNullOrEmpty(counts.MatchId))
-                        throw new InvalidDataException("O replay não identificou a partida.");
-                    if (counts.Time == DateTime.MinValue) counts.Time = work.LastWriteUtc;
-                    item = new ScanItem(
-                        work.Index, work.FilePath, work.Key, work.LastWriteUtc,
-                        OutcomeKind.Counted, counts, null);
+                    var replay = reader.ReadReplay(stream);
+
+                    if (reader.IsPartialReplay || replay.Info?.IsLive == true)
+                    {
+                        bool recent = nowUtc - work.LastWriteUtc <= ActiveReplayThreshold;
+                        item = new ScanItem(
+                            work.Index, work.FilePath, work.Key, work.LastWriteUtc,
+                            recent ? OutcomeKind.ActiveRecording : OutcomeKind.AbandonedIncomplete,
+                            null, null);
+                    }
+                    else if (string.IsNullOrWhiteSpace(replay.GameData?.CurrentPlaylist))
+                        throw new InvalidDataException("O replay não identificou o modo da partida.");
+                    else if (!IsCountedPlaylist(replay.GameData?.CurrentPlaylist))
+                    {
+                        var skippedCounts = new MatchChestCounts
+                        {
+                            MatchId = replay.GameData?.GameSessionId ?? "",
+                            Playlist = replay.GameData?.CurrentPlaylist ?? "",
+                        };
+                        item = new ScanItem(
+                            work.Index, work.FilePath, work.Key, work.LastWriteUtc,
+                            OutcomeKind.SkippedMode, skippedCounts, null);
+                    }
+                    else
+                    {
+                        var counts = reader.Classify(replay);
+                        if (string.IsNullOrEmpty(counts.MatchId))
+                            throw new InvalidDataException("O replay não identificou a partida.");
+                        if (counts.Time == DateTime.MinValue) counts.Time = work.LastWriteUtc;
+                        item = new ScanItem(
+                            work.Index, work.FilePath, work.Key, work.LastWriteUtc,
+                            OutcomeKind.Counted, counts, null);
+                    }
                 }
             }
             catch (Exception ex)
@@ -174,7 +185,7 @@ public sealed class ReplayScanner
                 }
             }
 
-            if (work.Key != FileKey(work.FilePath))
+            if (File.Exists(work.FilePath) && work.Key != FileKey(work.FilePath))
                 item = item with { Kind = OutcomeKind.ActiveRecording, Counts = null, Error = null };
             results[idx] = item;
             int doneNow = Interlocked.Increment(ref completed);
@@ -212,7 +223,6 @@ public sealed class ReplayScanner
                     bool wasPlayAgainPending = stats.Records.Any(r =>
                         r.Source == "play-again"
                         && (string.Equals(r.MatchId, item.Counts!.MatchId, StringComparison.OrdinalIgnoreCase)
-                            || (!string.IsNullOrEmpty(r.ReplayFile) && string.Equals(r.ReplayFile, fileName, StringComparison.OrdinalIgnoreCase))
                             || string.Equals(r.MatchId, "play-again:" + fileName, StringComparison.OrdinalIgnoreCase)));
                     if (stats.AddMatch(item.Counts!, "replay", fileName))
                     {

@@ -13,6 +13,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\ChestCounter.Core\ChestCounter.Core.csproj" />
+    <InternalsVisibleTo Include="ChestCounter.Checks" />
   </ItemGroup>
 
 </Project>

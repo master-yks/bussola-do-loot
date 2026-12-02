@@ -75,7 +75,7 @@ public static class LiveSessionJournal
             {
                 if (File.Exists(DefaultPath))
                 {
-                    using var fs = File.OpenRead(DefaultPath);
+                    using var fs = new FileStream(DefaultPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                     return JsonSerializer.Deserialize<LiveSessionState>(fs);
                 }
             }
@@ -121,7 +121,8 @@ public static class LiveSessionJournal
                 if (!File.Exists(DefaultPath)) return;
                 if (onlyIfFileName != null)
                 {
-                    var cur = JsonSerializer.Deserialize<LiveSessionState>(File.ReadAllText(DefaultPath));
+                    using var fs = new FileStream(DefaultPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    var cur = JsonSerializer.Deserialize<LiveSessionState>(fs);
                     if (cur != null && !string.Equals(cur.ReplayFileName, onlyIfFileName, StringComparison.OrdinalIgnoreCase))
                         return;
                 }
@@ -176,7 +177,10 @@ public sealed class LifetimeStats
             bool incomingAlias = m.MatchId.Equals("play-again:" + replayFile, StringComparison.OrdinalIgnoreCase)
                 || m.MatchId.Equals("ocr-rescue:" + replayFile, StringComparison.OrdinalIgnoreCase);
             existing = Records.FirstOrDefault(r => FileAlias(r)
-                || (incomingAlias && string.Equals(r.ReplayFile, replayFile, StringComparison.OrdinalIgnoreCase)));
+                || (incomingAlias && r.Source != "replay"
+                    && (r.MatchId.StartsWith("play-again:", StringComparison.OrdinalIgnoreCase)
+                        || r.MatchId.StartsWith("ocr-rescue:", StringComparison.OrdinalIgnoreCase))
+                    && string.Equals(r.ReplayFile, replayFile, StringComparison.OrdinalIgnoreCase)));
         }
 
         if (existing != null)
@@ -341,14 +345,47 @@ public static class StatsStore
     public static string DefaultPath => Path.Combine(
         AppChannel.DataDirectory, "stats.json");
 
-    public static LifetimeStats Load(string path)
+    public static LifetimeStats Load(string path) => Load(path, throwOnReadError: false);
+
+    public static LifetimeStats Load(string path, bool throwOnReadError)
     {
-        try
+        if (TryLoadFile(path, out var loaded, out var error))
+            return loaded;
+
+        var backupPath = path + ".bak";
+        if (TryLoadFile(backupPath, out var backup, out _))
+            return backup;
+
+        if (throwOnReadError && error is IOException or UnauthorizedAccessException)
+            throw new IOException($"Não foi possível ler {Path.GetFileName(path)} com segurança.", error);
+
+        // Preserve any unreadable non-empty file before creating a fresh history.
+        if (error is JsonException)
         {
-            if (File.Exists(path))
+            try
             {
-                using var fs = File.OpenRead(path);
-                var stats = JsonSerializer.Deserialize<LifetimeStats>(fs) ?? new();
+                if (File.Exists(path) && new FileInfo(path).Length > 0)
+                    File.Copy(path, $"{path}.corrupt-{DateTime.UtcNow:yyyyMMddHHmmss}", overwrite: true);
+            }
+            catch { }
+        }
+
+        return new() { Version = LifetimeStats.CurrentVersion };
+    }
+
+    private static bool TryLoadFile(string path, out LifetimeStats stats, out Exception? lastError)
+    {
+        stats = null!;
+        lastError = null;
+        if (!File.Exists(path)) return false;
+
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (fs.Length == 0) return false;
+                stats = JsonSerializer.Deserialize<LifetimeStats>(fs) ?? new();
                 if (stats.Version < LifetimeStats.CurrentVersion)
                 {
                     // Let the next parallel scan enrich replays still on disk (e.g. Playlist names)
@@ -359,15 +396,35 @@ public static class StatsStore
                 }
                 if (stats.Records.Count > 1)
                     stats.Records.Sort(static (a, b) => a.Time.CompareTo(b.Time));
-                return stats;
+                return true;
+            }
+            catch (IOException ex) when (attempt < 2)
+            {
+                lastError = ex;
+                Thread.Sleep(25 * (attempt + 1));
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+                return false;
             }
         }
-        catch { /* corrupt/old file -> start fresh rather than crash */ }
-        return new() { Version = LifetimeStats.CurrentVersion };
+        return false;
     }
 
-    public static void Save(string path, LifetimeStats stats) =>
+    public static void Save(string path, LifetimeStats stats)
+    {
+        if (stats.Records.Count > 0 && File.Exists(path))
+        {
+            try
+            {
+                if (new FileInfo(path).Length > 2)
+                    File.Copy(path, path + ".bak", overwrite: true);
+            }
+            catch { }
+        }
         WriteAtomically(path, JsonSerializer.Serialize(stats, Options));
+    }
 
     internal static void WriteAtomically(string path, string contents)
     {

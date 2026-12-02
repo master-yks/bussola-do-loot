@@ -8,13 +8,14 @@
     <Nullable>enable</Nullable>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationIcon>../ChestCounter.Gui/Assets/token.ico</ApplicationIcon>
-    <Version>1.2.0</Version>
+    <Version>1.3.0</Version>
     <Product>Bússola do Loot</Product>
     <Authors>master-yks</Authors>
     <Company>master-yks</Company>
     <AssemblyName>chestcounter-live</AssemblyName>
     <RootNamespace>ChestCounter.Live</RootNamespace>
     <SatelliteResourceLanguages>pt-BR</SatelliteResourceLanguages>
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>

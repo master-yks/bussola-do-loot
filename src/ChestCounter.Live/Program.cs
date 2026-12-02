@@ -29,7 +29,7 @@ if (args.Any(a => a.Equals("--scan", StringComparison.OrdinalIgnoreCase)))
     });
     sw.Stop();
     var season = stats.Over(ChestCounterService.SeasonStartUtc);
-    double tokenProb = TreasureCatalog.ChanceOfAtLeastOne(137_500, season.YourChests);
+    double tokenProb = TreasureCatalog.ChanceOfAtLeastOne(TreasureCatalog.TokenOneIn, season.YourChests);
     Console.WriteLine(
         $"Concluído em {sw.Elapsed.TotalSeconds:F2}s: Lidos={run.Parsed}, Novas={run.NewMatches}, JáContadas={run.AlreadyCounted}, " +
         $"ForaDoModo={run.SkippedMode}, EmGravação={run.ActiveRecording}, Abandonadas={run.AbandonedCrash}, Falhas={run.Failed}");
@@ -41,7 +41,7 @@ if (args.Any(a => a.Equals("--scan", StringComparison.OrdinalIgnoreCase)))
     return;
 }
 
-var counter = new LiveChestCounter();
+using var counter = new LiveChestCounter();
 if (args.Length > 0)
 {
     if (!counter.Available)
@@ -52,6 +52,12 @@ if (args.Length > 0)
     }
     Console.WriteLine($"Idioma do OCR: {counter.LanguageTag}");
     var engine = OcrEngine.TryCreateFromLanguage(new Language(counter.LanguageTag!));
+    if (engine == null)
+    {
+        Console.Error.WriteLine($"Não foi possível inicializar o OCR para {counter.LanguageTag}.");
+        Environment.ExitCode = 1;
+        return;
+    }
     foreach (var path in args)
     {
         if (!File.Exists(path))
@@ -66,7 +72,7 @@ if (args.Length > 0)
             using var imageStream = input.AsRandomAccessStream();
             var decoder = await BitmapDecoder.CreateAsync(imageStream);
             using var bitmap = await decoder.GetSoftwareBitmapAsync();
-            var raw = await engine!.RecognizeAsync(bitmap);
+            var raw = await engine.RecognizeAsync(bitmap);
             Console.WriteLine($"{Path.GetFileName(path)}: \"{raw.Text}\"");
             using var shot = new Bitmap(path);
             int chests = await counter.ChestsInPopup(shot);
@@ -85,28 +91,101 @@ Console.WriteLine($"Bússola do Loot · {ChestCounterService.Credits}");
 if (!counter.Available)
     Console.Error.WriteLine("Aviso: OCR indisponível no Windows; apenas o monitoramento automático de replays ficará ativo.");
 
+var statsCacheLock = new object();
+DateTime cachedStatsWrite = DateTime.MinValue;
+LifetimeStats? cachedStats = null;
+LifetimeStats GetCachedStats()
+{
+    DateTime writeUtc = DateTime.MinValue;
+    try { if (File.Exists(ChestCounterService.StatsPath)) writeUtc = File.GetLastWriteTimeUtc(ChestCounterService.StatsPath); }
+    catch { }
+    lock (statsCacheLock)
+    {
+        if (cachedStats != null && cachedStatsWrite == writeUtc)
+            return cachedStats;
+        cachedStats = ChestCounterService.LoadStats();
+        cachedStatsWrite = writeUtc;
+        return cachedStats;
+    }
+}
+
+using var shutdownCts = new CancellationTokenSource();
+Console.CancelKeyPress += (_, e) =>
+{
+    e.Cancel = true;
+    shutdownCts.Cancel();
+};
+
 OverlayServer? server = new OverlayServer()
 {
     ConfigProvider = OverlayConfig.Json,
-    StatsBuilder = live => ChestCounterService.OverlayJson(ChestCounterService.LoadStats(), live),
+    StatsBuilder = live => ChestCounterService.OverlayJson(GetCachedStats(), live),
 };
 try { server.Start(); Console.WriteLine($"Overlay OBS: http://localhost:{server.Port}/"); }
-catch { server = null; Console.WriteLine($"Porta {AppChannel.OverlayPort} já em uso pelo painel principal; enviando contagem ao painel."); }
+catch { server.Dispose(); server = null; Console.WriteLine($"Porta {AppChannel.OverlayPort} já em uso pelo painel principal; enviando contagem ao painel."); }
 
 using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
     { Timeout = TimeSpan.FromSeconds(1) };
-counter.Log += Console.WriteLine;
-counter.LiveChanged += async n =>
+
+var postLock = new object();
+bool postScheduled = false;
+int? pendingLiveValue = null;
+bool hasPendingPost = false;
+
+async Task DrainLivePostsAsync()
 {
-    if (server != null) server.LiveCount = n;
-    else
+    while (!shutdownCts.IsCancellationRequested)
     {
-        try { using var response = await http.PostAsync($"{AppChannel.OverlayUrl}live?n={n?.ToString() ?? ""}", null); }
-        catch (HttpRequestException) { }
-        catch (OperationCanceledException) { }
+        int? nextVal;
+        lock (postLock)
+        {
+            if (!hasPendingPost)
+            {
+                postScheduled = false;
+                return;
+            }
+            nextVal = pendingLiveValue;
+            hasPendingPost = false;
+        }
+        try
+        {
+            using var response = await http.PostAsync($"{AppChannel.OverlayUrl}live?n={nextVal?.ToString() ?? ""}", null, shutdownCts.Token);
+        }
+        catch { }
+    }
+}
+
+counter.Log += Console.WriteLine;
+counter.StatsUpdated += (_, updated) =>
+{
+    lock (statsCacheLock)
+    {
+        cachedStats = updated;
+        try { cachedStatsWrite = File.GetLastWriteTimeUtc(ChestCounterService.StatsPath); } catch { }
+    }
+};
+counter.LiveChanged += n =>
+{
+    if (server != null)
+    {
+        server.LiveCount = n;
+        return;
+    }
+    lock (postLock)
+    {
+        pendingLiveValue = n;
+        hasPendingPost = true;
+        if (!postScheduled)
+        {
+            postScheduled = true;
+            _ = DrainLivePostsAsync();
+        }
     }
 };
 
 counter.Start();
 Console.WriteLine("Monitoramento ativo. Jogue Fortnite em janela sem bordas. Ctrl+C para sair.\n");
-Thread.Sleep(Timeout.Infinite);
+try { await Task.Delay(Timeout.Infinite, shutdownCts.Token); }
+catch (OperationCanceledException) { }
+counter.Stop();
+server?.Dispose();

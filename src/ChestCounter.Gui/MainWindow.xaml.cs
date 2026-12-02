@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -61,7 +62,7 @@ public partial class MainWindow : Window
         string KindSummary);
 
     private readonly bool _isVerifyMode;
-    private LifetimeStats _stats = new();
+    private volatile LifetimeStats _stats = new();
     private OverlaySettings _overlay = new();
     private AppSettings _app = new();
     private OverlayServer? _server;
@@ -69,6 +70,13 @@ public partial class MainWindow : Window
     private InGameOverlay? _inGame;
     private Forms.NotifyIcon? _tray;
     private System.Drawing.Icon? _trayIcon;
+    private System.Windows.Threading.DispatcherTimer? _syncTimer;
+    private System.Windows.Threading.DispatcherTimer? _clockTimer;
+    private System.Windows.Threading.DispatcherTimer? _boundsSaveTimer;
+    private System.Windows.Threading.DispatcherTimer? _overlaySaveTimer;
+    private bool _boundsDirty;
+    private bool _overlayDirty;
+    private bool _isClosed;
     private bool _loadingSettings;
     private bool _scanning;
     private bool _windowReadyForBoundsSave;
@@ -77,6 +85,8 @@ public partial class MainWindow : Window
     private string _oddsCacheKey = "";
     private List<MatchHistoryRow> _allHistoryRows = new();
     private readonly Dictionary<string, RadioButton> _presetRadios = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, Brush> FrozenHexBrushes = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly CompareInfo PtBrCompare = CultureInfo.GetCultureInfo("pt-BR").CompareInfo;
     private bool _presetCardsBuilt;
     private bool _previewSimLive = true;
     private int _previewSimCount = 14;
@@ -108,6 +118,12 @@ public partial class MainWindow : Window
         if (AppChannel.IsTest)
         {
             Title = TitleBarProduct.Text = "Bússola do Loot · Testes";
+            TitleHudQuickButton.ToolTip = "Mostra ou oculta o contador flutuante de testes (atalhos globais ficam na edição estável)";
+            TitleHudStyleButton.ToolTip = "Abre o estúdio de estilos e transparência do overlay";
+            TitleHudLockButton.ToolTip = "Fixa o overlay de testes para impedir cliques acidentais durante o jogo";
+            OverlayHotkeysTitleRun.Text = "Canal de testes:";
+            OverlayHotkeysBodyRun.Text = " Atalhos globais (Ctrl+Shift+O/L/M) ficam reservados à edição estável · ";
+            OverlayHotkeysStyleRun.Text = "use os botões da barra superior ou desta aba.";
         }
         if (isVerifyMode)
             _stats = CreatePreviewHistory();
@@ -153,9 +169,9 @@ public partial class MainWindow : Window
         UpdateDiagnosticsText();
 
         // Keep stats synced if external CLI or background process updates stats.json
-        var syncTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+        _syncTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
         var lastWrite = isVerifyMode ? DateTime.MinValue : SafeStatsLastWrite();
-        syncTimer.Tick += (_, _) =>
+        _syncTimer.Tick += (_, _) =>
         {
             var curWrite = SafeStatsLastWrite();
             if (_scanning || curWrite == lastWrite) return;
@@ -164,22 +180,47 @@ public partial class MainWindow : Window
             Render();
             UpdateDiagnosticsText();
         };
-        if (!_isVerifyMode) syncTimer.Start();
+        if (!_isVerifyMode) _syncTimer.Start();
 
         // 1-second live countdown for Treasure Hour
-        var clock = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        clock.Tick += (_, _) =>
+        _clockTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _clockTimer.Tick += (_, _) =>
         {
             RenderTreasureHour();
             if (_overlay.ShowTreasureHour)
                 PushInGameStats();
         };
-        if (!_isVerifyMode) clock.Start();
+        if (!_isVerifyMode) _clockTimer.Start();
+
+        _boundsSaveTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+        _boundsSaveTimer.Tick += (_, _) =>
+        {
+            _boundsSaveTimer.Stop();
+            if (_boundsDirty)
+            {
+                _boundsDirty = false;
+                AppConfig.Save(_app);
+            }
+        };
+
+        _overlaySaveTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _overlaySaveTimer.Tick += (_, _) =>
+        {
+            _overlaySaveTimer.Stop();
+            if (_overlayDirty)
+            {
+                _overlayDirty = false;
+                try { OverlayConfig.Save(_overlay); } catch { }
+            }
+        };
+
+        OverviewScroll.SizeChanged += (_, _) => UpdateAdaptiveScrollHeights();
+        HistoryScroll.SizeChanged += (_, _) => UpdateAdaptiveScrollHeights();
 
         StateChanged += (_, _) =>
         {
             UpdateMaximizeIconAndFrame();
-            if (WindowState == WindowState.Minimized && _app.MinimizeToTray && !_isVerifyMode)
+            if (WindowState == WindowState.Minimized && _app.MinimizeToTray && !_isVerifyMode && _tray != null)
             {
                 Hide();
                 return;
@@ -223,20 +264,33 @@ public partial class MainWindow : Window
     private void ApplySmartInitialWindowBounds()
     {
         var wa = SystemParameters.WorkArea;
-        MinWidth = Math.Min(MinWidth, wa.Width);
-        MinHeight = Math.Min(MinHeight, wa.Height);
-        double idealW = Math.Clamp(Math.Round(wa.Width * 0.86), MinWidth, Math.Max(MinWidth, Math.Min(1340, wa.Width - 24)));
-        double idealH = Math.Clamp(Math.Round(wa.Height * 0.90), MinHeight, Math.Max(MinHeight, Math.Min(820, wa.Height - 20)));
-
         if (!_isVerifyMode && _app.WindowWidth is { } sw && _app.WindowHeight is { } sh && sw >= MinWidth && sh >= MinHeight)
         {
+            double rawL = _app.WindowLeft ?? wa.Left;
+            double rawT = _app.WindowTop ?? wa.Top;
+            try
+            {
+                var dpi = VisualTreeHelper.GetDpi(this);
+                double sx = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
+                double sy = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+                var probeRect = new System.Drawing.Rectangle(
+                    (int)Math.Round(rawL * sx), (int)Math.Round(rawT * sy),
+                    Math.Max(100, (int)Math.Round(sw * sx)), Math.Max(100, (int)Math.Round(sh * sy)));
+                var scr = Forms.Screen.FromRectangle(probeRect);
+                var swa = scr.WorkingArea;
+                wa = new Rect(swa.Left / sx, swa.Top / sy, swa.Width / sx, swa.Height / sy);
+            }
+            catch { }
+
+            MinWidth = Math.Min(MinWidth, wa.Width);
+            MinHeight = Math.Min(MinHeight, wa.Height);
             Width = Math.Clamp(sw, MinWidth, wa.Width);
             Height = Math.Clamp(sh, MinHeight, wa.Height);
 
             double left = _app.WindowLeft ?? (wa.Left + Math.Round((wa.Width - Width) / 2));
             double top = _app.WindowTop ?? (wa.Top + Math.Round((wa.Height - Height) / 2));
 
-            // Guarantee entire window titlebar and body start inside visible monitor WorkArea
+            // Guarantee entire window titlebar and body start inside visible target monitor WorkArea
             Left = Math.Clamp(left, wa.Left, Math.Max(wa.Left, wa.Right - Width));
             Top = Math.Clamp(top, wa.Top, Math.Max(wa.Top, wa.Bottom - Height));
 
@@ -245,6 +299,10 @@ public partial class MainWindow : Window
         }
         else
         {
+            MinWidth = Math.Min(MinWidth, wa.Width);
+            MinHeight = Math.Min(MinHeight, wa.Height);
+            double idealW = Math.Clamp(Math.Round(wa.Width * 0.86), MinWidth, Math.Max(MinWidth, Math.Min(1340, wa.Width - 24)));
+            double idealH = Math.Clamp(Math.Round(wa.Height * 0.90), MinHeight, Math.Max(MinHeight, Math.Min(820, wa.Height - 20)));
             Width = idealW;
             Height = idealH;
             Left = wa.Left + Math.Round((wa.Width - Width) / 2);
@@ -260,7 +318,7 @@ public partial class MainWindow : Window
         SaveWindowBounds();
     }
 
-    private void SaveWindowBounds()
+    private void SaveWindowBounds(bool immediate = false)
     {
         if (!_windowReadyForBoundsSave || _isVerifyMode || _loadingSettings) return;
         if (WindowState == WindowState.Minimized) return;
@@ -283,7 +341,18 @@ public partial class MainWindow : Window
             _app.WindowWidth = rb.Width;
             _app.WindowHeight = rb.Height;
         }
-        AppConfig.Save(_app);
+        if (immediate)
+        {
+            _boundsDirty = false;
+            _boundsSaveTimer?.Stop();
+            AppConfig.Save(_app);
+        }
+        else
+        {
+            _boundsDirty = true;
+            _boundsSaveTimer?.Stop();
+            _boundsSaveTimer?.Start();
+        }
     }
 
     private void UpdateMaximizeIconAndFrame()
@@ -329,16 +398,29 @@ public partial class MainWindow : Window
         return new Thickness(7);
     }
 
+    private void UpdateAdaptiveScrollHeights()
+    {
+        if (!IsInitialized || OverviewScroll == null || HistoryScroll == null) return;
+        double w = ActualWidth > 0 ? ActualWidth : Width;
+        if (w >= 1060)
+        {
+            double availH = OverviewScroll.ActualHeight;
+            OverviewGrid.MinHeight = Math.Max(0, availH);
+            double availHistH = HistoryScroll.ActualHeight;
+            HistoryGrid.Height = availHistH >= 360 ? availHistH : double.NaN;
+        }
+    }
+
     private void ApplyResponsiveLayout()
     {
         if (!IsInitialized || ToolbarGrid == null) return;
 
         double w = ActualWidth > 0 ? ActualWidth : Width;
-        double h = ActualHeight > 0 ? ActualHeight : Height;
+        StatusText.MaxWidth = Math.Clamp(w * 0.42, 220, 440);
 
         // Outer content padding tightens slightly in compact windows
         MainContentGrid.Margin = w < 960 ? new Thickness(12, 9, 12, 8) : new Thickness(20, 11, 20, 9);
-        TitleBarAuthorText.Visibility = w < 860 ? Visibility.Collapsed : Visibility.Visible;
+        TitleBarAuthorText.Visibility = w < 900 ? Visibility.Collapsed : Visibility.Visible;
 
         // 1) Navigation & Action Toolbar reflow
         bool stackedToolbar = w < 1230;
@@ -755,10 +837,15 @@ public partial class MainWindow : Window
 
     private static Brush HexBrush(string hex, Brush fallback)
     {
+        if (string.IsNullOrWhiteSpace(hex)) return fallback;
+        var key = hex.Trim();
+        if (FrozenHexBrushes.TryGetValue(key, out var cached)) return cached;
         try
         {
-            var b = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
+            var b = new SolidColorBrush((Color)ColorConverter.ConvertFromString(key));
             b.Freeze();
+            if (FrozenHexBrushes.Count < 128)
+                FrozenHexBrushes[key] = b;
             return b;
         }
         catch { return fallback; }
@@ -797,6 +884,7 @@ public partial class MainWindow : Window
 
         live.LiveChanged += n => Dispatcher.BeginInvoke(() =>
         {
+            if (_isClosed || !ReferenceEquals(_live, live)) return;
             if (n == null)
                 _stats = ChestCounterService.LoadStats();
 
@@ -828,6 +916,7 @@ public partial class MainWindow : Window
 
         live.StatsUpdated += (run, updatedStats) => Dispatcher.BeginInvoke(() =>
         {
+            if (_isClosed || !ReferenceEquals(_live, live)) return;
             _stats = updatedStats;
             _liveCount = live.CurrentLiveCount;
             if (_server != null) _server.LiveCount = _liveCount;
@@ -854,12 +943,13 @@ public partial class MainWindow : Window
 
         live.PopupRead += text => Dispatcher.BeginInvoke(() =>
         {
+            if (_isClosed || !ReferenceEquals(_live, live)) return;
             if (!_scanning)
                 StatusText.Text = $"Último aviso de EXP lido: “{text}”";
         });
 
-        live.Start();
         _live = live;
+        live.Start();
 
         if (live.Available)
         {
@@ -877,8 +967,9 @@ public partial class MainWindow : Window
 
     private void StopLive()
     {
-        _live?.Stop();
+        var prev = _live;
         _live = null;
+        prev?.Dispose();
         _liveCount = null;
         if (_server != null) _server.LiveCount = null;
         _inGame?.SetLive(null);
@@ -914,12 +1005,10 @@ public partial class MainWindow : Window
     private void ShowInGame()
     {
         _inGame ??= CreateInGame();
-        _inGame.ApplySettings(_overlay, _app.OverlayAnchor);
         _inGame.EnsureOnScreen();
         _inGame.Show();
         _inGame.SetLocked(_app.OverlayLocked, showToast: false);
-        _inGame.SetLive(_liveCount, allowPulse: false);
-        PushInGameStats();
+        _inGame.UpdateState(_overlay, BuildOverlayStatsSnapshot(), _liveCount, _app.OverlayAnchor, allowPulse: false);
         UpdateOverlayCoordsUi();
     }
 
@@ -955,12 +1044,12 @@ public partial class MainWindow : Window
     {
         if (sender is not Button { Tag: string anchor }) return;
         _app.OverlayAnchor = anchor;
-        _inGame ??= CreateInGame();
-        _inGame.SnapToAnchor(anchor);
-        _app.OverlayLeft = _inGame.Left;
-        _app.OverlayTop = _inGame.Top;
         if (!_app.InGameOverlay) SetInGameOverlay(true);
-        else AppConfig.Save(_app);
+        else _inGame ??= CreateInGame();
+        _inGame?.SnapToAnchor(anchor);
+        _app.OverlayLeft = _inGame?.Left;
+        _app.OverlayTop = _inGame?.Top;
+        AppConfig.Save(_app);
         UpdateOverlayCoordsUi();
         StatusText.Text = $"✓ Overlay posicionado ({((Button)sender).Content}).";
     }
@@ -1004,18 +1093,7 @@ public partial class MainWindow : Window
     private OverlayStatsSnapshot BuildOverlayStatsSnapshot()
     {
         var now = DateTime.UtcNow;
-        var hour = TreasureCatalog.CurrentOrNext(now);
-        bool thLive = hour != null && TreasureCatalog.IsLive(hour, now);
-        string thText = "";
-        if (hour != null)
-        {
-            var left = (thLive ? hour.EndUtc : hour.StartUtc) - now;
-            if (left < TimeSpan.Zero) left = TimeSpan.Zero;
-            string clock = left.TotalHours >= 24
-                ? $"{(int)left.TotalDays}d {left.Hours:00}h"
-                : $"{(int)left.TotalHours:00}:{left.Minutes:00}:{left.Seconds:00}";
-            thText = thLive ? $"★ {clock}" : clock;
-        }
+        var (thText, thLive, thLabel) = ChestCounterService.FormatTreasureHourStatus(now);
 
         if (ReferenceEquals(_overlaySnapCache.Stats, _stats)
             && _overlaySnapCache.Live == _liveCount
@@ -1027,16 +1105,21 @@ public partial class MainWindow : Window
 
         var season = _stats.Over(ChestCounterService.SeasonStartUtc);
         long seasonLive = season.YourChests + Math.Max(0, _liveCount ?? 0);
-        double tokenProb = TreasureCatalog.ChanceOfAtLeastOne(137_500, seasonLive);
+        double tokenProb = TreasureCatalog.ChanceOfAtLeastOne(TreasureCatalog.TokenOneIn, seasonLive);
         string tokenStr = TreasureCatalog.FormatChance(tokenProb, highPrecision: true);
 
-        int? lastMatchYou = _stats.Records.Count > 0 ? _stats.Records[^1].You : null;
         int best = 0;
+        MatchRecord? latest = null;
+        bool useSeasonScope = season.Matches > 0;
         foreach (var r in _stats.Records)
+        {
+            if (useSeasonScope && r.Time < ChestCounterService.SeasonStartUtc) continue;
             if (r.You > best) best = r.You;
+            if (latest == null || r.Time >= latest.Time) latest = r;
+        }
         double avg = season.Matches > 0 ? season.AvgYou : _stats.AvgYou;
 
-        var snap = new OverlayStatsSnapshot(avg, lastMatchYou, best, seasonLive, tokenStr, thText, thLive);
+        var snap = new OverlayStatsSnapshot(avg, latest?.You, best, seasonLive, tokenStr, thText, thLive, thLabel);
         _overlaySnapCache = (_stats, _liveCount, thText, thLive, snap);
         return snap;
     }
@@ -1263,7 +1346,20 @@ public partial class MainWindow : Window
         var matchPreset = OverlayPresets.All.FirstOrDefault(p => string.Equals(p.Id, _overlay.PresetId, StringComparison.OrdinalIgnoreCase));
         OverlayActivePresetBadgeText.Text = matchPreset != null ? matchPreset.Name : "✨ Estilo Personalizado";
         if (TitleHudStyleButton != null)
-            TitleHudStyleButton.Content = matchPreset != null ? $"🎨 {matchPreset.Name.Split(' ')[0]} Estilo" : "🎨 Custom";
+        {
+            if (matchPreset != null)
+            {
+                int spaceIdx = matchPreset.Name.IndexOf(' ');
+                string cleanName = spaceIdx > 0 && spaceIdx < matchPreset.Name.Length - 1
+                    ? matchPreset.Name[(spaceIdx + 1)..]
+                    : matchPreset.Name;
+                TitleHudStyleButton.Content = $"🎨 {cleanName}";
+            }
+            else
+            {
+                TitleHudStyleButton.Content = "🎨 Personalizado";
+            }
+        }
     }
 
     private void ApplyOverlayPresetInternal(OverlayPresetInfo preset, bool persist)
@@ -1319,8 +1415,8 @@ public partial class MainWindow : Window
     private void ApplyLiveOverlayChanges(bool persist)
     {
         RefreshPreviewHud(allowPulse: false);
-        _inGame?.ApplySettings(_overlay, _app.OverlayAnchor);
-        PushInGameStats();
+        if (_inGame != null)
+            _inGame.UpdateState(_overlay, BuildOverlayStatsSnapshot(), _liveCount, _app.OverlayAnchor, allowPulse: false);
         if (persist && !_isVerifyMode)
             SaveOverlay();
     }
@@ -1328,10 +1424,8 @@ public partial class MainWindow : Window
     private void RefreshPreviewHud(bool allowPulse = false)
     {
         if (PreviewHudView == null) return;
-        PreviewHudView.ApplySettings(_overlay);
-        PreviewHudView.SetStats(BuildOverlayStatsSnapshot());
         int? simLive = _previewSimLive ? _previewSimCount : null;
-        PreviewHudView.SetLive(simLive, allowPulse);
+        PreviewHudView.UpdateState(_overlay, BuildOverlayStatsSnapshot(), simLive, allowPulse);
 
         if (PreviewToggleStateButton != null)
         {
@@ -1525,7 +1619,21 @@ public partial class MainWindow : Window
         }
     }
 
-    private void SaveOverlay() { try { OverlayConfig.Save(_overlay); } catch { } }
+    private void SaveOverlay(bool immediate = false)
+    {
+        if (immediate)
+        {
+            _overlayDirty = false;
+            _overlaySaveTimer?.Stop();
+            try { OverlayConfig.Save(_overlay); } catch { }
+        }
+        else
+        {
+            _overlayDirty = true;
+            _overlaySaveTimer?.Stop();
+            _overlaySaveTimer?.Start();
+        }
+    }
 
     private void WorkspaceTab_Checked(object sender, RoutedEventArgs e)
     {
@@ -1688,22 +1796,40 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
-        SaveWindowBounds();
+        _isClosed = true;
+        _syncTimer?.Stop();
+        _clockTimer?.Stop();
+        if (_boundsDirty) SaveWindowBounds(immediate: true);
+        else _boundsSaveTimer?.Stop();
+        if (_overlayDirty && !_isVerifyMode) SaveOverlay(immediate: true);
+        else _overlaySaveTimer?.Stop();
+
         if (!_isVerifyMode)
         {
             try
             {
                 var h = new WindowInteropHelper(this).Handle;
-                UnregisterHotKey(h, HotkeyToggle);
-                UnregisterHotKey(h, HotkeyLock);
-                UnregisterHotKey(h, HotkeyStyleCycle);
+                if (!AppChannel.IsTest)
+                {
+                    UnregisterHotKey(h, HotkeyToggle);
+                    UnregisterHotKey(h, HotkeyLock);
+                    UnregisterHotKey(h, HotkeyStyleCycle);
+                    HwndSource.FromHwnd(h)?.RemoveHook(WndProc);
+                }
             }
             catch { }
         }
-        _live?.Stop();
+        var live = _live;
+        _live = null;
+        live?.Dispose();
         _inGame?.Close();
         _server?.Dispose();
-        if (_tray != null) { _tray.Visible = false; _tray.Dispose(); }
+        if (_tray != null)
+        {
+            _tray.Visible = false;
+            _tray.ContextMenuStrip?.Dispose();
+            _tray.Dispose();
+        }
         _trayIcon?.Dispose();
         base.OnClosed(e);
     }
@@ -1810,8 +1936,8 @@ public partial class MainWindow : Window
             : "Jogue uma partida para registrar seu recorde.";
 
         // Hero Token Probability Card
-        double soloTokenP = TreasureCatalog.ChanceOfAtLeastOne(137_500, seasonYou);
-        double squadTokenP = TreasureCatalog.ChanceOfAtLeastOne(137_500, seasonSquad);
+        double soloTokenP = TreasureCatalog.ChanceOfAtLeastOne(TreasureCatalog.TokenOneIn, seasonYou);
+        double squadTokenP = TreasureCatalog.ChanceOfAtLeastOne(TreasureCatalog.TokenOneIn, seasonSquad);
         HeroTokenChanceText.Text = TreasureCatalog.FormatChance(soloTokenP, highPrecision: true);
         HeroTokenSubText.Text = seasonSquad > seasonYou
             ? $"c/ equipe ≥ {TreasureCatalog.FormatChance(squadTokenP, true)} · ver gráficos →"
@@ -1974,7 +2100,7 @@ public partial class MainWindow : Window
             if (r.UntypedChests > 0) kindParts.Add($"Sem tipo {r.UntypedChests}");
             string kindSummary = kindParts.Count > 0 ? string.Join("   ·   ", kindParts) : "Nenhum baú pessoal";
             string tip = $"Partida #{i + 1} · {r.Time.ToLocalTime():dd/MM/yyyy HH:mm:ss}\nModo: {modeStr}\nSeus baús abertos: {r.You} (Total visível c/ equipe: ≥ {r.SquadVisibleChests})\n{kindSummary}{matesDetail}{prizesDetail}";
-            string searchKey = $"{i + 1} {whenStr} {modeStr} {kindSummary} {prizeSummary} {string.Join(' ', r.Mates.Select(m => m.Name))}".ToLowerInvariant();
+            string searchKey = $"{i + 1} {whenStr} {modeStr} {kindSummary} {prizeSummary} {string.Join(' ', r.Mates.Select(m => m.Name))}";
 
             rows.Add(new MatchHistoryRow(
                 $"#{i + 1}",
@@ -2003,10 +2129,10 @@ public partial class MainWindow : Window
     private void ApplyMatchHistoryFilter()
     {
         if (MatchHistoryList == null) return;
-        string q = (HistorySearchBox?.Text ?? "").Trim().ToLowerInvariant();
+        string q = (HistorySearchBox?.Text ?? "").Trim();
         var filtered = string.IsNullOrEmpty(q)
             ? _allHistoryRows
-            : _allHistoryRows.Where(r => r.SearchKey.Contains(q, StringComparison.Ordinal)).ToList();
+            : _allHistoryRows.Where(r => PtBrCompare.IndexOf(r.SearchKey, q, CompareOptions.IgnoreNonSpace | CompareOptions.IgnoreCase) >= 0).ToList();
 
         MatchHistoryList.ItemsSource = filtered;
         if (HistoryEmptyFilterText != null)
@@ -2022,12 +2148,24 @@ public partial class MainWindow : Window
         var now = DateTime.UtcNow;
         var hour = TreasureCatalog.CurrentOrNext(now);
         bool live = hour != null && TreasureCatalog.IsLive(hour, now);
+        bool isGoldenWeek = TreasureCatalog.IsGoldenWeek(now);
+        var refBoosts = TreasureCatalog.ReferenceBoostsAt(now);
 
         if (hour == null)
         {
-            HourTitleText.Text = "Evento Caça ao Tesouro encerrado";
-            HourBoostText.Text = "Todos os seus dados da temporada permanecem salvos.";
-            HourCountdownText.Text = "ENCERRADO";
+            if (now < TreasureCatalog.OutOfTimeEventUtc)
+            {
+                var toEvent = TreasureCatalog.OutOfTimeEventUtc - now;
+                HourCountdownText.Text = $"{(int)toEvent.TotalHours:00}:{toEvent.Minutes:00}:{toEvent.Seconds:00}";
+                HourTitleText.Text = "Portas do evento Out of Time abertas!";
+                HourBoostText.Text = $"Evento ao vivo às {TreasureCatalog.OutOfTimeEventUtc.ToLocalTime():HH:mm} (1 traje dourado garantido ao participar).";
+            }
+            else
+            {
+                HourTitleText.Text = "Evento Caça ao Tesouro encerrado";
+                HourBoostText.Text = "Todos os seus dados da temporada permanecem salvos.";
+                HourCountdownText.Text = "ENCERRADO";
+            }
         }
         else
         {
@@ -2036,28 +2174,45 @@ public partial class MainWindow : Window
             HourCountdownText.Text = left.TotalHours >= 24
                 ? $"{(int)left.TotalDays}d {left.Hours:00}:{left.Minutes:00}:{left.Seconds:00}"
                 : $"{(int)left.TotalHours:00}:{left.Minutes:00}:{left.Seconds:00}";
-            HourTitleText.Text = live
-                ? $"🔥 HORA DO TESOURO AO VIVO ATÉ {hour.EndUtc.ToLocalTime():HH:mm}"
-                : $"Próxima Hora do Tesouro · {hour.StartUtc.ToLocalTime():ddd HH:mm}";
-            HourBoostText.Text = string.Join("   ·   ", hour.Boosts.Select(b =>
+
+            if (hour.IsGrandFinale)
+            {
+                HourTitleText.Text = live
+                    ? $"🔥 ÚLTIMA HORA DO TESOURO AO VIVO ATÉ {hour.EndUtc.ToLocalTime():HH:mm}"
+                    : $"🏆 ÚLTIMA HORA DO TESOURO · {hour.StartUtc.ToLocalTime():ddd dd/MM, HH:mm}–{hour.EndUtc.ToLocalTime():HH:mm}";
+            }
+            else
+            {
+                HourTitleText.Text = live
+                    ? $"🔥 HORA DO TESOURO AO VIVO ATÉ {hour.EndUtc.ToLocalTime():HH:mm}"
+                    : $"Próxima Hora do Tesouro · {hour.StartUtc.ToLocalTime():ddd HH:mm}";
+            }
+
+            string boostSummary = string.Join("   ·   ", hour.Boosts.Select(b =>
                 $"{TreasureCatalog.Odds.First(o => o.Kind == b.Key).ShortLabel} ×{b.Value:0.#}"));
+            if (hour.IsGrandFinale && live)
+                HourBoostText.Text = $"{boostSummary}\n🔥 Maiores multiplicadores da temporada ativos agora!";
+            else if (isGoldenWeek)
+                HourBoostText.Text = $"{boostSummary}\n✨ Semana Dourada ativa: Trajes ×2 · 5 semanas no pool";
+            else
+                HourBoostText.Text = boostSummary;
         }
 
         HourBorder.Background = live ? HexBrush("#2A121D", ResBrush("CardAlt")) : ResBrush("CardAlt");
         HourBorder.BorderBrush = live ? ResBrush("Gem") : Brushes.Transparent;
         HourBorder.BorderThickness = live ? new Thickness(0, 0, 0, 1) : new Thickness(0);
-        HourTitleText.Foreground = ResBrush(live ? "Gem" : "Text");
-        HourCountdownText.Foreground = ResBrush(live ? "Gold" : "Gold");
+        HourTitleText.Foreground = ResBrush(live ? "Gem" : (hour?.IsGrandFinale == true ? "Gold" : "Text"));
+        HourCountdownText.Foreground = ResBrush("Gold");
         HourBoostText.Foreground = ResBrush("Steel");
 
         var week = TreasureCatalog.WeekAt(now);
         var (seasonYou, seasonSquad, _, _) = GetLiveSeasonTotals();
-        string key = $"{live}|{week?.Number}|{seasonYou}|{seasonSquad}";
+        string key = $"{live}|{hour?.StartUtc.Ticks}|{isGoldenWeek}|{week?.Number}|{seasonYou}|{seasonSquad}";
         if (key == _oddsCacheKey) return;
         _oddsCacheKey = key;
 
         WeekText.Text = week != null
-            ? $"Chances Acumuladas · Semana {week.Number}"
+            ? (isGoldenWeek ? $"Chances · Semana {week.Number} (Dourada)" : $"Chances Acumuladas · Semana {week.Number}")
             : "Chances Acumuladas na Temporada";
 
         var textBrush = ResBrush("Text");
@@ -2066,9 +2221,13 @@ public partial class MainWindow : Window
 
         OddsList.ItemsSource = TreasureCatalog.Odds.Select(o =>
         {
-            double boost = live && hour!.Boosts.TryGetValue(o.Kind, out var b) ? b : 1.0;
+            double activeBoost = live && hour!.Boosts.TryGetValue(o.Kind, out var hb)
+                ? hb
+                : TreasureCatalog.ActiveBaseBoost(o.Kind, now);
+            double oneInNow = o.OneIn / activeBoost;
+
             string item = week != null && week.Prizes.TryGetValue(o.Kind, out var name) ? name
-                : o.Kind == TreasureCatalog.Token ? "Desbloqueia 14 dias grátis na Loja Pirata"
+                : o.Kind == TreasureCatalog.Token ? "Desbloqueia 2×14 dias grátis na Loja Pirata"
                 : o.Kind == TreasureCatalog.Gizmo ? "Localizadores e engenhocas compartilhadas"
                 : "Recompensa temática da semana";
 
@@ -2077,21 +2236,33 @@ public partial class MainWindow : Window
             var barColor = HexBrush(o.HexColor, goldBrush);
             double clamped = Math.Clamp(p, 0.008, 1.0);
 
-            long halfChests = TreasureCatalog.ChestsForTargetProbability(o.OneIn, 0.50);
+            long halfChests = TreasureCatalog.ChestsForTargetProbability(oneInNow, 0.50);
             bool shared = o.Kind is TreasureCatalog.Token or TreasureCatalog.Gizmo;
             string sqLine = shared && seasonSquad > seasonYou
                 ? $"\nChance efetiva c/ esquadrão (≥{seasonSquad:N0} baús): ≥ {TreasureCatalog.FormatChance(TreasureCatalog.ChanceOfAtLeastOne(o.OneIn, seasonSquad), true)}"
                 : "";
-            string boostLine = TreasureCatalog.UsualBoosts.TryGetValue(o.Kind, out var ub)
-                ? $"\nTaxa na Hora do Tesouro (×{ub:0.#}): 1 em {Math.Round(o.OneIn / ub):N0}"
+            string activeLine = activeBoost > 1.0 && !live
+                ? $"\nTaxa ativa na Semana Dourada (×{activeBoost:0.#}): 1 em {Math.Round(oneInNow):N0} por baú"
                 : "";
-            string tip = $"{o.Label}\nItem atual: {item}\nTaxa base: 1 em {o.OneIn:N0} por baú{boostLine}\nSua chance acumulada ({seasonYou:N0} baús): {TreasureCatalog.FormatChance(p, true)}{sqLine}\nPonto de 50% (cara ou coroa): {halfChests:N0} baús";
+            string boostLabel = hour?.IsGrandFinale == true || now >= TreasureCatalog.GoldenWeekStartUtc
+                ? "Última Hora do Tesouro"
+                : "Hora do Tesouro";
+            string boostLine = refBoosts.TryGetValue(o.Kind, out var ub)
+                ? $"\nTaxa na {boostLabel} (×{ub:0.#}): 1 em {Math.Round(o.OneIn / ub):N0}"
+                : "";
+            string gwPoolNote = isGoldenWeek && o.Kind == TreasureCatalog.Outfit
+                ? "\nPool Semana Dourada (5 trajes): ~1 em 156.250 agora · ~1 em 15.625 na Hora Final"
+                : isGoldenWeek && o.Kind == TreasureCatalog.Car
+                    ? "\nPool Semana Dourada (5 veículos): ~1 em 1.563 agora · ~1 em 156 na Hora Final"
+                    : "";
+            string tip = $"{o.Label}\nItem atual: {item}\nTaxa base da temporada: 1 em {o.OneIn:N0} por baú{activeLine}{boostLine}{gwPoolNote}\nSua chance acumulada ({seasonYou:N0} baús): {TreasureCatalog.FormatChance(p, true)}{sqLine}\nPonto de 50% (taxa atual): {halfChests:N0} baús";
 
+            var oddsBrush = activeBoost > 1.0 ? (live ? gemBrush : goldBrush) : textBrush;
             return new OddsQuickRow(
                 o.Label,
                 item,
-                $"1 em {Math.Round(o.OneIn / boost):N0}",
-                boost > 1 ? gemBrush : textBrush,
+                $"1 em {Math.Round(oneInNow):N0}",
+                oddsBrush,
                 luck,
                 barColor,
                 new GridLength(clamped, GridUnitType.Star),
@@ -2106,32 +2277,46 @@ public partial class MainWindow : Window
     {
         if (!IsInitialized || ProbCurrentText == null) return;
 
+        var now = DateTime.UtcNow;
+        var refBoosts = TreasureCatalog.ReferenceBoostsAt(now);
+        bool isGoldenWeek = TreasureCatalog.IsGoldenWeek(now);
         var selected = TreasureCatalog.Odds.FirstOrDefault(o => o.Kind == _selectedProbKind)
                        ?? TreasureCatalog.Odds[0];
         var (seasonYou, seasonSquad, _, seasonAvg) = GetLiveSeasonTotals();
         double realAvg = Math.Max(1.0, seasonAvg);
 
         bool isSharedWithSquad = selected.Kind is TreasureCatalog.Token or TreasureCatalog.Gizmo;
-        double boostMult = TreasureCatalog.UsualBoosts.TryGetValue(selected.Kind, out var bm) ? bm : 1.0;
+        bool useSquad = isSharedWithSquad && ShowSquadCurveCheck.IsChecked == true && seasonSquad > seasonYou;
+        long effectiveChests = useSquad ? seasonSquad : seasonYou;
+        double boostMult = refBoosts.TryGetValue(selected.Kind, out var bm) ? bm : 1.0;
+
+        if (CurveBoostLegendText != null)
+        {
+            CurveBoostLegendText.Text = boostMult > 1.0
+                ? $"Última Hora (×{boostMult:0.#})"
+                : "Sem bônus extra";
+        }
 
         double soloProb = TreasureCatalog.ChanceOfAtLeastOne(selected.OneIn, seasonYou);
         ProbCurrentText.Text = TreasureCatalog.FormatChance(soloProb, highPrecision: true);
         ProbCurrentText.Foreground = HexBrush(selected.HexColor, ResBrush("Gold"));
         ProbCurrentSubText.Text = $"com {seasonYou:N0} baús abertos por você";
 
-        if (isSharedWithSquad && ShowSquadCurveCheck.IsChecked == true && seasonSquad > seasonYou)
+        if (useSquad)
         {
             double sqProb = TreasureCatalog.ChanceOfAtLeastOne(selected.OneIn, seasonSquad);
             ProbSecondaryTitleText.Text = "Chance Efetiva c/ Esquadrão";
             ProbBoostedText.Text = "≥ " + TreasureCatalog.FormatChance(sqProb, highPrecision: true);
-            ProbBoostedSubText.Text = $"≥ {seasonSquad:N0} baús visíveis (compartilhado)";
+            ProbBoostedSubText.Text = boostMult > 1.0
+                ? $"≥ {seasonSquad:N0} baús · Última Hora ×{boostMult:0.#} (1/{Math.Round(selected.OneIn / boostMult):N0})"
+                : $"≥ {seasonSquad:N0} baús visíveis (compartilhado)";
         }
         else if (boostMult > 1.0)
         {
             double boostProb = TreasureCatalog.ChanceOfAtLeastOne(selected.OneIn / boostMult, seasonYou);
-            ProbSecondaryTitleText.Text = $"Equivalente Hora do Tesouro (×{boostMult:0.#})";
+            ProbSecondaryTitleText.Text = $"Última Hora do Tesouro (×{boostMult:0.#})";
             ProbBoostedText.Text = TreasureCatalog.FormatChance(boostProb, highPrecision: true);
-            ProbBoostedSubText.Text = $"taxa turbo: 1 em {Math.Round(selected.OneIn / boostMult):N0} por baú";
+            ProbBoostedSubText.Text = $"taxa máxima: 1 em {Math.Round(selected.OneIn / boostMult):N0} por baú";
         }
         else
         {
@@ -2141,17 +2326,19 @@ public partial class MainWindow : Window
             ProbBoostedSubText.Text = $"média estatística em {seasonYou:N0} baús";
         }
 
-        long plus50Chests = seasonYou + (long)Math.Round(50 * realAvg);
+        long plus50Chests = effectiveChests + (long)Math.Round(50 * realAvg);
         double plus50Prob = TreasureCatalog.ChanceOfAtLeastOne(selected.OneIn, plus50Chests);
-        ProbProjectedText.Text = TreasureCatalog.FormatChance(plus50Prob, highPrecision: true);
-        ProbProjectedSubText.Text = $"após ~{plus50Chests:N0} baús ({realAvg:F1}/partida)";
+        ProbProjectedText.Text = (useSquad ? "≥ " : "") + TreasureCatalog.FormatChance(plus50Prob, highPrecision: true);
+        ProbProjectedSubText.Text = useSquad
+            ? $"c/ esquadrão (~{plus50Chests:N0} baús)"
+            : $"após ~{plus50Chests:N0} baús ({realAvg:F1}/partida)";
 
         long halfChests = TreasureCatalog.ChestsForTargetProbability(selected.OneIn, 0.50);
         ProbHalfwayText.Text = halfChests.ToString("N0");
-        long remHalf = Math.Max(0, halfChests - seasonYou);
+        long remHalf = Math.Max(0, halfChests - effectiveChests);
         ProbHalfwaySubText.Text = remHalf == 0
             ? "✓ Você já superou 50% de probabilidade!"
-            : $"faltam {remHalf:N0} baús para 50% de chance";
+            : $"faltam {remHalf:N0} baús{(useSquad ? " (c/ equipe)" : "")} para 50%";
 
         CurveChartTitleText.Text = $"Curva Acumulada — {selected.Label} (1 em {selected.OneIn:N0})";
         HistoryProbTitleText.Text = $"Sua Evolução Real — {selected.ShortLabel}";
@@ -2160,11 +2347,9 @@ public partial class MainWindow : Window
         var cumSeries = _stats.CumulativeSeries(ChestCounterService.SeasonStartUtc);
         _seasonProgPoints = cumSeries.Select(pt =>
         {
-            long effectiveChests = isSharedWithSquad && ShowSquadCurveCheck.IsChecked == true
-                ? pt.CumulativeSquadChests
-                : pt.CumulativeYourChests;
-            return (pt.MatchNumber, pt.TimeUtc, pt.MatchChests, effectiveChests,
-                TreasureCatalog.ChanceOfAtLeastOne(selected.OneIn, effectiveChests));
+            long ptChests = useSquad ? pt.CumulativeSquadChests : pt.CumulativeYourChests;
+            return (pt.MatchNumber, pt.TimeUtc, pt.MatchChests, ptChests,
+                TreasureCatalog.ChanceOfAtLeastOne(selected.OneIn, ptChests));
         }).ToList();
 
         if (_liveCount is > 0)
@@ -2180,7 +2365,6 @@ public partial class MainWindow : Window
             : "sem partidas";
 
         // Build 7-tier full comparison matrix
-        var now = DateTime.UtcNow;
         var week = TreasureCatalog.WeekAt(now);
         var seasonRecs = _stats.RecordsSince(ChestCounterService.SeasonStartUtc);
         int gizmosPulled = seasonRecs.Sum(r => r.Prizes.Count(p => Treasures.IsGizmo(p.PrizeId)));
@@ -2189,10 +2373,12 @@ public partial class MainWindow : Window
         OddsComparisonList.ItemsSource = TreasureCatalog.Odds.Select(o =>
         {
             string itemName = week != null && week.Prizes.TryGetValue(o.Kind, out var wkItem) ? wkItem
-                : o.Kind == TreasureCatalog.Token ? "Acesso completo à Loja Pirata"
+                : o.Kind == TreasureCatalog.Token ? "Acesso completo à Loja Pirata (2×14 dias)"
                 : o.Kind == TreasureCatalog.Gizmo ? "Engenhocas compartilhadas c/ equipe"
                 : "Cosmético raro da semana";
 
+            double activeBaseMult = TreasureCatalog.ActiveBaseBoost(o.Kind, now);
+            double oneInDisplay = o.OneIn / activeBaseMult;
             double pSolo = TreasureCatalog.ChanceOfAtLeastOne(o.OneIn, seasonYou);
             bool shared = o.Kind is TreasureCatalog.Token or TreasureCatalog.Gizmo;
             double pSquad = TreasureCatalog.ChanceOfAtLeastOne(o.OneIn, seasonSquad);
@@ -2215,16 +2401,22 @@ public partial class MainWindow : Window
 
             long c50 = TreasureCatalog.ChestsForTargetProbability(o.OneIn, 0.50);
             long c90 = TreasureCatalog.ChestsForTargetProbability(o.OneIn, 0.90);
-            string tip = $"{o.Label} — {itemName}\nTaxa individual: 1 em {o.OneIn:N0} por baú\nSua chance atual ({seasonYou:N0} baús): {TreasureCatalog.FormatChance(pSolo, true)}\n" +
+            string gwTip = activeBaseMult > 1.0
+                ? $"\nSemana Dourada ativa (×{activeBaseMult:0.#}): 1 em {Math.Round(oneInDisplay):N0} por baú"
+                : "";
+            string finaleTip = refBoosts.TryGetValue(o.Kind, out var fb)
+                ? $"\nÚltima Hora (05/12, 13:20–15:20 BRT · ×{fb:0.#}): 1 em {Math.Round(o.OneIn / fb):N0} por baú"
+                : "";
+            string tip = $"{o.Label} — {itemName}\nTaxa base da temporada: 1 em {o.OneIn:N0} por baú{gwTip}{finaleTip}\nSua chance acumulada ({seasonYou:N0} baús): {TreasureCatalog.FormatChance(pSolo, true)}\n" +
                          (shared ? $"Chance c/ esquadrão (≥{seasonSquad:N0} baús): ≥ {TreasureCatalog.FormatChance(pSquad, true)}\n" : "") +
-                         $"Projeção em +50 partidas (~{p50c:N0} baús): {p50s}\nProjeção em +100 partidas (~{p100c:N0} baús): {p100s}\nMarcos matemáticos: 50% em {c50:N0} baús · 90% em {c90:N0} baús";
+                         $"Projeção em +50 partidas (~{p50c:N0} baús): {p50s}\nProjeção em +100 partidas (~{p100c:N0} baús): {p100s}\nMarcos matemáticos (base): 50% em {c50:N0} baús · 90% em {c90:N0} baús";
 
             var brush = HexBrush(o.HexColor, ResBrush("Gold"));
             double fill = Math.Clamp(pSolo, 0.008, 1.0);
             return new OddsMatrixRow(
                 o.Label,
                 itemName,
-                $"1 em {o.OneIn:N0}",
+                activeBaseMult > 1.0 ? $"1 em {Math.Round(oneInDisplay):N0} (×{activeBaseMult:0.#})" : $"1 em {o.OneIn:N0}",
                 TreasureCatalog.FormatChance(pSolo, highPrecision: true),
                 sqCol,
                 proj,
@@ -2421,7 +2613,7 @@ public partial class MainWindow : Window
                 };
                 candidate.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
                 double lx = x + (barW - candidate.DesiredSize.Width) * 0.5;
-                if (lx > lastLabelRight + 3 || isTop)
+                if (lx > lastLabelRight + 3)
                 {
                     Canvas.SetLeft(candidate, Math.Clamp(lx, 0, Math.Max(0, w - candidate.DesiredSize.Width)));
                     Canvas.SetTop(candidate, Math.Max(0, y - candidate.DesiredSize.Height - 2));
@@ -2469,7 +2661,8 @@ public partial class MainWindow : Window
         var selected = TreasureCatalog.Odds.FirstOrDefault(o => o.Kind == _selectedProbKind) ?? TreasureCatalog.Odds[0];
         var (_, _, _, seasonAvg) = GetLiveSeasonTotals();
         double realAvg = Math.Max(1.0, seasonAvg);
-        double boostMult = TreasureCatalog.UsualBoosts.TryGetValue(selected.Kind, out var bm) ? bm : 1.0;
+        var refBoosts = TreasureCatalog.ReferenceBoostsAt(DateTime.UtcNow);
+        double boostMult = refBoosts.TryGetValue(selected.Kind, out var bm) ? bm : 1.0;
 
         long simChests = (long)Math.Round(((mx - padL) / plotW) * _probChartMaxChests);
         double simBaseP = TreasureCatalog.ChanceOfAtLeastOne(selected.OneIn, simChests);
@@ -2494,7 +2687,7 @@ public partial class MainWindow : Window
 
         long estMatches = (long)Math.Ceiling(simChests / realAvg);
         string boostLine = boostMult > 1.0
-            ? $"\nHora do Tesouro (×{boostMult:0.#}): {TreasureCatalog.FormatChance(simBoostP, true)}"
+            ? $"\nÚltima Hora (×{boostMult:0.#}): {TreasureCatalog.FormatChance(simBoostP, true)}"
             : "";
 
         ProbCurveTooltipBorder.BorderBrush = HexBrush(selected.HexColor, ResBrush("Gold"));
@@ -2505,7 +2698,7 @@ public partial class MainWindow : Window
 
         ProbCurveHoverText.Text =
             $"Em {simChests:N0} baús (~{estMatches:N0} partidas): Base {TreasureCatalog.FormatChance(simBaseP, true)}" +
-            (boostMult > 1.0 ? $" · Turbo {TreasureCatalog.FormatChance(simBoostP, true)}" : "");
+            (boostMult > 1.0 ? $" · Última Hora (×{boostMult:0.#}) {TreasureCatalog.FormatChance(simBoostP, true)}" : "");
     }
 
     private void RebuildProbabilityCurveChart()
@@ -2524,7 +2717,8 @@ public partial class MainWindow : Window
         double realAvg = Math.Max(1.0, seasonAvg);
         bool isShared = selected.Kind is TreasureCatalog.Token or TreasureCatalog.Gizmo;
         bool showSquad = isShared && ShowSquadCurveCheck.IsChecked == true && seasonSquad > seasonYou;
-        double boostMult = TreasureCatalog.UsualBoosts.TryGetValue(selected.Kind, out var bm) ? bm : 1.0;
+        var refBoosts = TreasureCatalog.ReferenceBoostsAt(DateTime.UtcNow);
+        double boostMult = refBoosts.TryGetValue(selected.Kind, out var bm) ? bm : 1.0;
 
         const double padL = 52, padR = 18, padT = 14, padB = 24;
         double plotW = w - padL - padR;
@@ -3027,7 +3221,7 @@ public partial class MainWindow : Window
             {
                 var r = recs[i];
                 cum += r.You;
-                double tokenP = TreasureCatalog.ChanceOfAtLeastOne(137_500, cum);
+                double tokenP = TreasureCatalog.ChanceOfAtLeastOne(TreasureCatalog.TokenOneIn, cum);
                 string prizes = string.Join(" | ", r.Prizes.Select(p => Treasures.Name(p.PrizeId)));
                 sb.AppendLine(string.Join(";",
                     i + 1,
@@ -3113,6 +3307,7 @@ public partial class MainWindow : Window
             }));
 
             sw.Stop();
+            if (_isClosed) return;
             _stats = stats;
             _live?.NotifyExternalScan(stats);
             _oddsCacheKey = "";
@@ -3138,9 +3333,12 @@ public partial class MainWindow : Window
         }
         finally
         {
-            ScanProgressBar.Visibility = Visibility.Collapsed;
-            ScanButton.Content = "Sincronizar";
-            ResetButton.IsEnabled = ScanButton.IsEnabled = true;
+            if (!_isClosed)
+            {
+                ScanProgressBar.Visibility = Visibility.Collapsed;
+                ScanButton.Content = "Sincronizar";
+                ResetButton.IsEnabled = ScanButton.IsEnabled = true;
+            }
             _scanning = false;
         }
     }

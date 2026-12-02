@@ -19,7 +19,7 @@ namespace ChestCounter.Ocr;
 //    the match and resets the live counter without requiring a return to the Lobby.
 // 3) Watches %LOCALAPPDATA%\FortniteGame\Saved\Demos via FileSystemWatcher + verification loop so every
 //    completed .replay is parsed with bit-level accuracy and seamlessly consolidated into LifetimeStats.
-public sealed partial class LiveChestCounter
+public sealed partial class LiveChestCounter : IDisposable
 {
     private readonly OcrEngine? _engine = CreateEngine();
 
@@ -43,9 +43,13 @@ public sealed partial class LiveChestCounter
     private readonly HashSet<string> _closingReplays = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _finalizedSessionIds = new(StringComparer.OrdinalIgnoreCase);
 
+    private readonly object _lifecycleLock = new();
     private CancellationTokenSource? _cts;
     private FileSystemWatcher? _watcher;
     private readonly SemaphoreSlim _watchWake = new(0, 1);
+    private Task? _bgTasks;
+    private bool _disposed;
+    private long _matchEpoch;
 
     // False if Windows has no OCR language installed (replay & log watching still work even without OCR!).
     public bool Available => _engine != null;
@@ -77,11 +81,22 @@ public sealed partial class LiveChestCounter
     public LiveChestCounter(string? customLogPath = null)
     {
         _logWatcher = new FortniteLogWatcher(customLogPath);
-        _logWatcher.MatchStarted += OnLogMatchStarted;
-        _logWatcher.DemoRecordingStarted += OnLogDemoRecordingStarted;
+        _logWatcher.MatchStarted += s => OnLogMatchOrRecordingStarted(s);
+        _logWatcher.DemoRecordingStarted += s => OnLogMatchOrRecordingStarted(s);
         _logWatcher.PlayAgainTriggered += HandlePlayAgainTriggered;
         _logWatcher.ReturnedToLobby += OnLogReturnedToLobby;
         _logWatcher.DemoStopped += OnLogDemoStopped;
+    }
+
+    public void Dispose()
+    {
+        Stop();
+        lock (_lifecycleLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _watchWake.Dispose();
+        }
     }
 
     // Called by the GUI after a manual/startup scan finishes so if the active replay was just indexed,
@@ -103,6 +118,7 @@ public sealed partial class LiveChestCounter
                     _closingReplays.Remove(active);
                     _activeReplayName = null;
                     _activeSessionId = null;
+                    _matchEpoch++;
                     if (_liveRaw >= 0)
                     {
                         _liveRaw = -1;
@@ -119,34 +135,57 @@ public sealed partial class LiveChestCounter
 
     public void Start()
     {
-        if (_cts != null) return;
-        _cts = new CancellationTokenSource();
-        var token = _cts.Token;
+        lock (_lifecycleLock)
+        {
+            if (_disposed || _cts != null) return;
+            var cts = new CancellationTokenSource();
+            _cts = cts;
+            var token = cts.Token;
 
-        SetupFileSystemWatcher();
-        var initTask = Task.Run(InitializeLogState, token);
-        _ = Task.Run(() => LogWatchLoop(initTask, token));
-        _ = Task.Run(() => MatchWatchLoop(initTask, token));
-        if (_engine != null)
-            _ = Task.Run(() => CaptureLoop(token));
+            SetupFileSystemWatcher();
+            var initTask = Task.Run(InitializeLogState, token);
+            var t1 = Task.Run(() => LogWatchLoop(initTask, token));
+            var t2 = Task.Run(() => MatchWatchLoop(initTask, token));
+            _bgTasks = _engine != null
+                ? Task.WhenAll(t1, t2, Task.Run(() => CaptureLoop(token)))
+                : Task.WhenAll(t1, t2);
+        }
     }
 
     public void Stop()
     {
-        try { _watcher?.Dispose(); } catch { }
-        _watcher = null;
-        _cts?.Cancel();
-        _cts = null;
+        CancellationTokenSource? cts;
+        Task? bg;
+        lock (_lifecycleLock)
+        {
+            try { _watcher?.Dispose(); } catch { }
+            _watcher = null;
+            cts = _cts;
+            _cts = null;
+            bg = _bgTasks;
+            _bgTasks = null;
+        }
+
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+            WakeWatcher();
+            try { bg?.Wait(TimeSpan.FromSeconds(1.5)); } catch { }
+            cts.Dispose();
+        }
+
         lock (_stateLock)
         {
             _inPlayAgainQueue = false;
             _liveRaw = -1;
+            _matchEpoch++;
         }
         LiveChanged?.Invoke(null);
     }
 
     private void WakeWatcher()
     {
+        if (_disposed) return;
         if (_watchWake.CurrentCount == 0)
         {
             try { _watchWake.Release(); } catch { }
@@ -155,6 +194,7 @@ public sealed partial class LiveChestCounter
 
     private void SetupFileSystemWatcher()
     {
+        if (_watcher != null || _disposed) return;
         try
         {
             var demos = ChestCounterService.DefaultDemosPath;
@@ -168,6 +208,12 @@ public sealed partial class LiveChestCounter
             fsw.Created += Wake;
             fsw.Changed += Wake;
             fsw.Renamed += (_, e) => Wake(_, e);
+            fsw.Error += (_, _) =>
+            {
+                try { fsw.Dispose(); } catch { }
+                if (ReferenceEquals(_watcher, fsw)) _watcher = null;
+                WakeWatcher();
+            };
             _watcher = fsw;
         }
         catch { _watcher = null; }
@@ -207,7 +253,7 @@ public sealed partial class LiveChestCounter
         }
     }
 
-    private void OnLogMatchStarted(FortniteMatchSnapshot snap)
+    private void OnLogMatchOrRecordingStarted(FortniteMatchSnapshot snap)
     {
         bool emitZero = false;
         lock (_stateLock)
@@ -224,32 +270,7 @@ public sealed partial class LiveChestCounter
             if (_liveRaw < 0 && !FortniteLogWatcher.IsFrontendPlaylist(_activePlaylist))
             {
                 _liveRaw = 0;
-                emitZero = true;
-            }
-        }
-
-        if (emitZero)
-            LiveChanged?.Invoke(0);
-        WakeWatcher();
-    }
-
-    private void OnLogDemoRecordingStarted(FortniteMatchSnapshot snap)
-    {
-        bool emitZero = false;
-        lock (_stateLock)
-        {
-            _inPlayAgainQueue = false;
-            if (!string.IsNullOrEmpty(snap.SessionId))
-                _activeSessionId = snap.SessionId;
-            if (!string.IsNullOrEmpty(snap.PlaylistId))
-                _activePlaylist = snap.PlaylistId;
-            if (snap.MatchStartedUtc != DateTime.MinValue)
-                _activeStartUtc = snap.MatchStartedUtc;
-            _lastLiveActivityUtc = DateTime.UtcNow;
-
-            if (_liveRaw < 0 && !FortniteLogWatcher.IsFrontendPlaylist(_activePlaylist))
-            {
-                _liveRaw = 0;
+                _matchEpoch++;
                 emitZero = true;
             }
         }
@@ -264,6 +285,7 @@ public sealed partial class LiveChestCounter
         lock (_stateLock)
         {
             _inPlayAgainQueue = false;
+            _matchEpoch++;
         }
         WakeWatcher();
     }
@@ -336,6 +358,7 @@ public sealed partial class LiveChestCounter
             _activeReplayName = null;
             _activeSessionId = null;
             _liveRaw = -1;
+            _matchEpoch++;
         }
 
         try
@@ -424,6 +447,7 @@ public sealed partial class LiveChestCounter
                     else if (_inPlayAgainQueue)
                     {
                         // User pressed "Play Again" right before opening the tracker: finalize immediately!
+                        FortniteMatchSnapshot finalizeSnap;
                         lock (_stateLock)
                         {
                             _activeReplayName = savedLive.ReplayFileName;
@@ -431,9 +455,9 @@ public sealed partial class LiveChestCounter
                             _activeSessionId ??= savedLive.SessionId;
                             _activePlaylist ??= savedLive.Playlist;
                             _liveRaw = savedLive.LiveChests;
+                            finalizeSnap = new FortniteMatchSnapshot(_activeSessionId, _activePlaylist, savedLive.StartedUtc, DateTime.UtcNow);
                         }
-                        HandlePlayAgainTriggered(new FortniteMatchSnapshot(
-                            _activeSessionId, _activePlaylist, savedLive.StartedUtc, DateTime.UtcNow));
+                        HandlePlayAgainTriggered(finalizeSnap);
                     }
                     else
                     {
@@ -457,6 +481,7 @@ public sealed partial class LiveChestCounter
         {
             try
             {
+                if (_watcher == null) SetupFileSystemWatcher();
                 var files = ChestCounterService.FindReplays();
                 if (files.Count > 0)
                 {
@@ -570,6 +595,7 @@ public sealed partial class LiveChestCounter
                                 if (switched || _liveRaw < 0)
                                 {
                                     _liveRaw = 0;
+                                    _matchEpoch++;
                                     emitZero = true;
                                 }
                             }
@@ -594,6 +620,7 @@ public sealed partial class LiveChestCounter
                                         _activeReplayName = null;
                                         _activeSessionId = null;
                                         _liveRaw = -1;
+                                        _matchEpoch++;
                                         resetActiveToIdle = true;
                                     }
                                 }
@@ -626,6 +653,7 @@ public sealed partial class LiveChestCounter
                     string? sessionSnapshot = null;
                     string? playlistSnapshot = null;
 
+                    var logSnap = _logWatcher.GetSnapshot();
                     lock (_stateLock)
                     {
                         if (!_inPlayAgainQueue && !_closingReplays.Contains(fileName) && _activeReplayName != fileName)
@@ -633,18 +661,19 @@ public sealed partial class LiveChestCounter
                             bool switchedMatch = _activeReplayName != null;
                             _activeReplayName = fileName;
                             _activeStartUtc = newestGrowingCandidate.CreationTimeUtc;
-                            if (!string.IsNullOrEmpty(_logWatcher.CurrentSessionId))
-                                _activeSessionId = _logWatcher.CurrentSessionId;
-                            if (!string.IsNullOrEmpty(_logWatcher.CurrentPlaylistId)
-                                && !FortniteLogWatcher.IsFrontendPlaylist(_logWatcher.CurrentPlaylistId))
+                            if (!string.IsNullOrEmpty(logSnap.SessionId))
+                                _activeSessionId = logSnap.SessionId;
+                            if (!string.IsNullOrEmpty(logSnap.PlaylistId)
+                                && !FortniteLogWatcher.IsFrontendPlaylist(logSnap.PlaylistId))
                             {
-                                _activePlaylist = _logWatcher.CurrentPlaylistId;
+                                _activePlaylist = logSnap.PlaylistId;
                             }
                             _lastLiveActivityUtc = nowUtc;
 
                             if (_liveRaw < 0 || switchedMatch)
                             {
                                 _liveRaw = 0;
+                                _matchEpoch++;
                                 emitZero = true;
                             }
 
@@ -680,6 +709,7 @@ public sealed partial class LiveChestCounter
                         if (_liveRaw >= 0)
                         {
                             _liveRaw = -1;
+                            _matchEpoch++;
                             clearClosedGame = true;
                         }
                     }
@@ -714,87 +744,122 @@ public sealed partial class LiveChestCounter
 
         int credited = 0;      // chests already counted from the popup currently on screen
         int emptyFrames = 0;
+        long lastEpoch = -1;
+        Bitmap? captureBmp = null;
+        Graphics? captureGfx = null;
 
-        while (!token.IsCancellationRequested)
+        try
         {
-            // While waiting on the post-match "Play Again" spectator screen, never credit stray UI text to a finished match.
-            if (_inPlayAgainQueue)
+            while (!token.IsCancellationRequested)
             {
-                credited = 0;
-                emptyFrames = 0;
-                try { await Task.Delay(350, token); } catch { break; }
-                continue;
-            }
-
-            var window = GetForegroundWindow();
-            if (window != lastWindow)
-            {
-                gameInFocus = IsGameWindow(window);
-                lastWindow = window;
-            }
-            if (!gameInFocus
-                || !GetClientRect(window, out var bounds) || bounds.Right <= 100 || bounds.Bottom <= 100)
-            {
-                try { await Task.Delay(650, token); } catch { break; }
-                continue;
-            }
-
-            Point origin = default;
-            if (!ClientToScreen(window, ref origin))
-            {
-                try { await Task.Delay(250, token); } catch { break; }
-                continue;
-            }
-
-            var area = PopupArea(new Rectangle(origin.X, origin.Y, bounds.Right, bounds.Bottom));
-            int n = 0;
-            try
-            {
-                using var shot = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppArgb);
-                using (var g = Graphics.FromImage(shot)) g.CopyFromScreen(area.X, area.Y, 0, 0, area.Size);
-                n = await ChestsInPopup(shot);
-            }
-            catch { }
-
-            if (token.IsCancellationRequested) return;
-            if (n > credited && !_inPlayAgainQueue)
-            {
-                int next = -1;
-                string? replaySnapshot = null;
-                DateTime startSnapshot = default;
-                string? sessionSnapshot = null;
-                string? playlistSnapshot = null;
-
+                long epoch;
+                bool inPlayAgain;
                 lock (_stateLock)
                 {
-                    if (!_inPlayAgainQueue)
+                    epoch = _matchEpoch;
+                    inPlayAgain = _inPlayAgainQueue;
+                }
+                if (epoch != lastEpoch)
+                {
+                    credited = 0;
+                    emptyFrames = 0;
+                    lastEpoch = epoch;
+                }
+
+                // While waiting on the post-match "Play Again" spectator screen, never credit stray UI text to a finished match.
+                if (inPlayAgain)
+                {
+                    credited = 0;
+                    emptyFrames = 0;
+                    try { await Task.Delay(350, token); } catch { break; }
+                    continue;
+                }
+
+                var window = GetForegroundWindow();
+                if (window != lastWindow)
+                {
+                    gameInFocus = IsGameWindow(window);
+                    lastWindow = window;
+                }
+                if (!gameInFocus
+                    || !GetClientRect(window, out var bounds) || bounds.Right <= 100 || bounds.Bottom <= 100)
+                {
+                    try { await Task.Delay(650, token); } catch { break; }
+                    continue;
+                }
+
+                Point origin = default;
+                if (!ClientToScreen(window, ref origin))
+                {
+                    try { await Task.Delay(250, token); } catch { break; }
+                    continue;
+                }
+
+                var area = PopupArea(new Rectangle(origin.X, origin.Y, bounds.Right, bounds.Bottom));
+                int n = 0;
+                try
+                {
+                    if (captureBmp == null || captureBmp.Width != area.Width || captureBmp.Height != area.Height)
                     {
-                        int cur = _liveRaw < 0 ? 0 : _liveRaw;
-                        next = cur + (n - credited);
-                        _liveRaw = next;
-                        _lastLiveActivityUtc = DateTime.UtcNow;
-                        replaySnapshot = _activeReplayName;
-                        startSnapshot = _activeStartUtc;
-                        sessionSnapshot = _activeSessionId;
-                        playlistSnapshot = _activePlaylist;
+                        captureGfx?.Dispose();
+                        captureBmp?.Dispose();
+                        captureBmp = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppArgb);
+                        captureGfx = Graphics.FromImage(captureBmp);
+                    }
+                    captureGfx!.CopyFromScreen(area.X, area.Y, 0, 0, area.Size);
+                    n = await ChestsInPopup(captureBmp);
+                }
+                catch { }
+
+                if (token.IsCancellationRequested) return;
+                if (n > credited)
+                {
+                    int next = -1;
+                    string? replaySnapshot = null;
+                    DateTime startSnapshot = default;
+                    string? sessionSnapshot = null;
+                    string? playlistSnapshot = null;
+
+                    lock (_stateLock)
+                    {
+                        if (!_inPlayAgainQueue && _matchEpoch == epoch)
+                        {
+                            int cur = _liveRaw < 0 ? 0 : _liveRaw;
+                            next = cur + (n - credited);
+                            _liveRaw = next;
+                            _lastLiveActivityUtc = DateTime.UtcNow;
+                            replaySnapshot = _activeReplayName;
+                            startSnapshot = _activeStartUtc;
+                            sessionSnapshot = _activeSessionId;
+                            playlistSnapshot = _activePlaylist;
+                        }
+                    }
+
+                    if (next >= 0)
+                    {
+                        credited = n;
+                        if (!string.IsNullOrEmpty(replaySnapshot))
+                            LiveSessionJournal.Save(replaySnapshot, startSnapshot, next, sessionSnapshot, playlistSnapshot);
+
+                        LiveChanged?.Invoke(next);
+                        Log?.Invoke($"[{DateTime.Now:HH:mm:ss}] Baú detectado ao vivo (nesta partida: {next})");
+                    }
+                    else
+                    {
+                        credited = 0;
                     }
                 }
 
-                credited = n;
-                if (next >= 0)
-                {
-                    if (!string.IsNullOrEmpty(replaySnapshot))
-                        LiveSessionJournal.Save(replaySnapshot, startSnapshot, next, sessionSnapshot, playlistSnapshot);
+                emptyFrames = n == 0 ? emptyFrames + 1 : 0;
+                if (emptyFrames >= 4) credited = 0;
 
-                    LiveChanged?.Invoke(next);
-                    Log?.Invoke($"[{DateTime.Now:HH:mm:ss}] Baú detectado ao vivo (nesta partida: {next})");
-                }
+                try { await Task.Delay(110, token); } catch { break; }
             }
-
-            emptyFrames = n == 0 ? emptyFrames + 1 : 0;
-            if (emptyFrames >= 4) credited = 0;
-
-            try { await Task.Delay(110, token); } catch { break; }
+        }
+        finally
+        {
+            captureGfx?.Dispose();
+            captureBmp?.Dispose();
         }
     }
 
@@ -858,6 +923,7 @@ public sealed partial class LiveChestCounter
         if (w < 8 || h < 8) return false;
 
         int brightPixels = 0;
+        int crispWhitePixels = 0;
         var data = area.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         try
         {
@@ -871,9 +937,11 @@ public sealed partial class LiveChestCounter
                     for (int x = 0; x < w; x += 2)
                     {
                         int px = x * 4;
-                        if (row[px] >= minBrightness && row[px + 1] >= minBrightness && row[px + 2] >= minBrightness)
+                        byte b = row[px], g = row[px + 1], r = row[px + 2];
+                        if (b >= minBrightness && g >= minBrightness && r >= minBrightness)
                         {
                             brightPixels++;
+                            if (b >= 215 && g >= 215 && r >= 215) crispWhitePixels++;
                             hash ^= (ulong)((y << 16) ^ x);
                             hash *= 1099511628211UL;
                         }
@@ -885,6 +953,9 @@ public sealed partial class LiveChestCounter
         {
             area.UnlockBits(data);
         }
+        // Include quantized crisp-white count so fade-in animations invalidate stale 0-count cache entries.
+        hash ^= (ulong)(crispWhitePixels >> 3);
+        hash *= 1099511628211UL;
         return brightPixels >= 14;
     }
 
@@ -909,8 +980,8 @@ public sealed partial class LiveChestCounter
         bool secondHasXp = false;
         int secondCount = 0;
 
-        // Run 3x scale pass when 2x didn't read XP or read XP without a chest label / multiplier check
-        if (!firstHasXp || firstCount == 0 || a.Any(l => l.Contains('x', StringComparison.OrdinalIgnoreCase) || l.Contains('×')))
+        // Run 3x scale pass only when 2x missed XP, missed chest label, or shows a non-XP multiplier hint (x2/×2)
+        if (!firstHasXp || firstCount == 0 || ChestPopup.HasMultiplierHint(a))
         {
             b = await ReadWhiteText(area, scale: 3, minBrightness: 205);
             secondHasXp = b.Any(ChestPopup.HasExperience);

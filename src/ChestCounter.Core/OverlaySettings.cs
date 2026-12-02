@@ -407,86 +407,123 @@ public static class OverlayPresets
 public static class OverlayConfig
 {
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
+    private static readonly object Sync = new();
+    private static (DateTime WriteUtc, string Json)? _cachedJson;
 
     public static string Path => System.IO.Path.Combine(
         AppChannel.DataDirectory, "overlay.json");
 
     public static OverlaySettings Load()
     {
-        try
+        lock (Sync)
         {
-            if (File.Exists(Path))
+            try
             {
-                using var doc = JsonDocument.Parse(File.ReadAllText(Path));
-                bool isLegacyV1 = !doc.RootElement.TryGetProperty("SchemaVersion", out var sv) || sv.GetInt32() < 2;
-                var s = JsonSerializer.Deserialize<OverlaySettings>(doc.RootElement.GetRawText()) ?? new();
-
-                if (isLegacyV1)
+                if (File.Exists(Path))
                 {
-                    s.SchemaVersion = OverlaySettings.CurrentSchemaVersion;
-                    if (s.Accent is "#F5C147" or "#E7B23C" or "#F3F1EC")
-                        s.Accent = OverlaySettings.DefaultAccent;
+                    using var fs = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using var sr = new StreamReader(fs);
+                    string raw = sr.ReadToEnd();
+                    using var doc = JsonDocument.Parse(raw);
+                    bool isLegacyV1 = !doc.RootElement.TryGetProperty("SchemaVersion", out var sv)
+                        || sv.ValueKind != JsonValueKind.Number
+                        || !sv.TryGetInt32(out int svNum)
+                        || svNum < 2;
+                    var s = JsonSerializer.Deserialize<OverlaySettings>(doc.RootElement.GetRawText()) ?? new();
+
+                    if (isLegacyV1)
+                    {
+                        s.SchemaVersion = OverlaySettings.CurrentSchemaVersion;
+                        if (s.Accent is "#F5C147" or "#E7B23C" or "#F3F1EC")
+                            s.Accent = OverlaySettings.DefaultAccent;
+                    }
+
+                    if (s.Title is "Chest Counter" or "Chest Tracker" or "Contador de Baús" or "Contador de baús")
+                        s.Title = "Bússola do Loot";
+                    s.Normalize();
+                    return s;
                 }
-
-                if (s.Title is "Chest Counter" or "Chest Tracker" or "Contador de Baús" or "Contador de baús")
-                    s.Title = "Bússola do Loot";
-                s.Normalize();
-                return s;
             }
-        }
-        catch { }
+            catch { }
 
-        var fresh = OverlayPresets.All[0].Create();
-        fresh.Normalize();
-        return fresh;
+            var fresh = OverlayPresets.All[0].Create();
+            fresh.Normalize();
+            return fresh;
+        }
     }
 
     public static void Save(OverlaySettings s)
     {
-        s.SchemaVersion = OverlaySettings.CurrentSchemaVersion;
-        s.Normalize();
-        var dir = System.IO.Path.GetDirectoryName(Path)!;
-        Directory.CreateDirectory(dir);
-        var tmp = Path + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(s, Options));
-        File.Move(tmp, Path, overwrite: true);
+        lock (Sync)
+        {
+            s.SchemaVersion = OverlaySettings.CurrentSchemaVersion;
+            s.Normalize();
+            var dir = System.IO.Path.GetDirectoryName(Path)!;
+            Directory.CreateDirectory(dir);
+            var tmp = Path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(tmp, JsonSerializer.Serialize(s, Options));
+                File.Move(tmp, Path, overwrite: true);
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+            _cachedJson = (File.GetLastWriteTimeUtc(Path), BuildJson(s));
+        }
     }
 
-    // Full configuration as JSON for the OBS Browser Source /config.json endpoint (read fresh each request).
+    private static string BuildJson(OverlaySettings s) => JsonSerializer.Serialize(new
+    {
+        presetId = s.PresetId,
+        title = string.IsNullOrWhiteSpace(s.Title) ? "Bússola do Loot" : s.Title,
+        accent = s.Accent,
+        secondaryAccent = s.SecondaryAccent,
+        backgroundHex = s.BackgroundHex,
+        textHex = s.TextHex,
+        layout = s.Layout,
+        chrome = s.Chrome,
+        fontStyle = s.FontStyle,
+        bgOpacity = s.BgOpacity,
+        hudOpacity = s.HudOpacity,
+        scale = s.Scale,
+        textStroke = s.TextStroke,
+        borderStrength = s.BorderStrength,
+        textShadow = s.TextShadow,
+        accentBar = s.AccentBar,
+        showIcon = s.ShowIcon,
+        showLive = s.ShowLive,
+        showSeason = s.ShowSeason,
+        showToken = s.ShowToken,
+        showAvg = s.ShowAvg,
+        showLast = s.ShowLast,
+        showBest = s.ShowBest,
+        showTreasureHour = s.ShowTreasureHour,
+        showHeader = s.ShowHeader,
+        showLabels = s.ShowLabels,
+        pulseOnChest = s.PulseOnChest,
+        dimWhenIdle = s.DimWhenIdle,
+        hideWhenIdle = s.HideWhenIdle,
+        syncObsStyle = s.SyncObsStyle,
+        domain = ChestCounterService.Domain,
+    });
+
+    // Full configuration as JSON for the OBS Browser Source /config.json endpoint (cached by file timestamp).
     public static string Json()
     {
-        var s = Load();
-        return JsonSerializer.Serialize(new
+        lock (Sync)
         {
-            presetId = s.PresetId,
-            title = string.IsNullOrWhiteSpace(s.Title) ? "Bússola do Loot" : s.Title,
-            accent = s.Accent,
-            secondaryAccent = s.SecondaryAccent,
-            backgroundHex = s.BackgroundHex,
-            textHex = s.TextHex,
-            layout = s.Layout,
-            chrome = s.Chrome,
-            fontStyle = s.FontStyle,
-            bgOpacity = s.BgOpacity,
-            hudOpacity = s.HudOpacity,
-            scale = s.Scale,
-            textStroke = s.TextStroke,
-            borderStrength = s.BorderStrength,
-            textShadow = s.TextShadow,
-            accentBar = s.AccentBar,
-            showIcon = s.ShowIcon,
-            showLive = s.ShowLive,
-            showSeason = s.ShowSeason,
-            showToken = s.ShowToken,
-            showAvg = s.ShowAvg,
-            showLast = s.ShowLast,
-            showBest = s.ShowBest,
-            showTreasureHour = s.ShowTreasureHour,
-            showHeader = s.ShowHeader,
-            showLabels = s.ShowLabels,
-            pulseOnChest = s.PulseOnChest,
-            syncObsStyle = s.SyncObsStyle,
-            domain = ChestCounterService.Domain,
-        });
+            DateTime writeUtc = DateTime.MinValue;
+            try { if (File.Exists(Path)) writeUtc = File.GetLastWriteTimeUtc(Path); }
+            catch { }
+
+            if (_cachedJson is { } cached && cached.WriteUtc == writeUtc)
+                return cached.Json;
+
+            var json = BuildJson(Load());
+            _cachedJson = (writeUtc, json);
+            return json;
+        }
     }
 }

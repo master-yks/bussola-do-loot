@@ -14,6 +14,7 @@ public sealed class OverlayServer : IDisposable
     private static readonly Lazy<byte[]> ChestPngBytes = new(LoadChestPng);
 
     private readonly List<TcpListener> _listeners = new();
+    private readonly object _lifecycleLock = new();
     private CancellationTokenSource? _cts;
 
     public volatile string StatsJson = "{}";
@@ -43,47 +44,51 @@ public sealed class OverlayServer : IDisposable
 
     public void Start()
     {
-        if (_cts != null) return;
-        var cts = new CancellationTokenSource();
-        var ipv4 = new TcpListener(IPAddress.Loopback, Port);
-        TcpListener? ipv6 = null;
-
-        try
+        lock (_lifecycleLock)
         {
-            ipv4.Start();
-            _listeners.Add(ipv4);
+            if (_cts != null) return;
+            var cts = new CancellationTokenSource();
+            var ipv4 = new TcpListener(IPAddress.Loopback, Port);
+            TcpListener? ipv6 = null;
 
-            if (Socket.OSSupportsIPv6)
+            try
             {
-                try
-                {
-                    ipv6 = new TcpListener(IPAddress.IPv6Loopback, Port);
-                    ipv6.Start();
-                    _listeners.Add(ipv6);
-                }
-                catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
-                {
-                    throw;
-                }
-                catch
-                {
-                    try { ipv6?.Stop(); } catch { }
-                }
-            }
+                ipv4.Start();
+                _listeners.Add(ipv4);
 
-            _cts = cts;
-            foreach (var listener in _listeners)
-                _ = AcceptLoopAsync(listener, cts.Token);
-        }
-        catch
-        {
-            foreach (var listener in _listeners)
-            {
-                try { listener.Stop(); } catch { }
+                if (Socket.OSSupportsIPv6)
+                {
+                    try
+                    {
+                        ipv6 = new TcpListener(IPAddress.IPv6Loopback, Port);
+                        ipv6.Start();
+                        _listeners.Add(ipv6);
+                    }
+                    catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        try { ipv6?.Stop(); } catch { }
+                    }
+                }
+
+                _cts = cts;
+                var token = cts.Token;
+                foreach (var listener in _listeners)
+                    _ = AcceptLoopAsync(listener, token);
             }
-            _listeners.Clear();
-            cts.Dispose();
-            throw;
+            catch
+            {
+                foreach (var listener in _listeners)
+                {
+                    try { listener.Stop(); } catch { }
+                }
+                _listeners.Clear();
+                cts.Dispose();
+                throw;
+            }
         }
     }
 
@@ -116,12 +121,14 @@ public sealed class OverlayServer : IDisposable
 
                 while (!ct.IsCancellationRequested)
                 {
+                    using var reqTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    reqTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+                    var rct = reqTimeout.Token;
+
                     string? requestLine;
                     try
                     {
-                        using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                        readTimeout.CancelAfter(TimeSpan.FromSeconds(15));
-                        requestLine = await reader.ReadLineAsync(readTimeout.Token).ConfigureAwait(false);
+                        requestLine = await reader.ReadLineAsync(rct).ConfigureAwait(false);
                     }
                     catch { break; }
 
@@ -134,7 +141,9 @@ public sealed class OverlayServer : IDisposable
 
                     while (true)
                     {
-                        string? header = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                        string? header;
+                        try { header = await reader.ReadLineAsync(rct).ConfigureAwait(false); }
+                        catch { header = null; }
                         if (string.IsNullOrEmpty(header)) break;
 
                         int colon = header.IndexOf(':');
@@ -152,13 +161,19 @@ public sealed class OverlayServer : IDisposable
                             contentLength = len;
                     }
 
+                    if (contentLength > 65536)
+                    {
+                        await WriteResponseAsync(stream, 400, "text/plain; charset=utf-8", [], keepAlive: false, ct).ConfigureAwait(false);
+                        break;
+                    }
+
                     if (contentLength > 0)
                     {
                         char[] discard = new char[Math.Min(contentLength, 4096)];
                         int remaining = contentLength;
                         while (remaining > 0)
                         {
-                            int n = await reader.ReadAsync(discard.AsMemory(0, Math.Min(remaining, discard.Length)), ct).ConfigureAwait(false);
+                            int n = await reader.ReadAsync(discard.AsMemory(0, Math.Min(remaining, discard.Length)), rct).ConfigureAwait(false);
                             if (n <= 0) break;
                             remaining -= n;
                         }
@@ -188,7 +203,12 @@ public sealed class OverlayServer : IDisposable
 
                     if (path == "/live" && method.Equals("POST", StringComparison.OrdinalIgnoreCase) && !hasOrigin)
                     {
-                        string? nParam = TryGetQueryParam(query, "n");
+                        if (!TryGetQueryParam(query, "n", out var nParam))
+                        {
+                            await WriteResponseAsync(stream, 400, "application/json", [], keepAlive, ct).ConfigureAwait(false);
+                            if (!keepAlive) break;
+                            continue;
+                        }
                         if (string.IsNullOrEmpty(nParam)) LiveCount = null;
                         else if (int.TryParse(nParam, out var count) && count >= 0) LiveCount = count;
                         else
@@ -250,17 +270,28 @@ public sealed class OverlayServer : IDisposable
         return name.Equals("localhost", StringComparison.OrdinalIgnoreCase) || name == "127.0.0.1";
     }
 
-    private static string? TryGetQueryParam(string query, string key)
+    private static bool TryGetQueryParam(string query, string key, out string? value)
     {
-        if (string.IsNullOrEmpty(query)) return null;
-        foreach (var part in query.Split('&'))
+        value = null;
+        if (string.IsNullOrEmpty(query)) return true;
+        try
         {
-            int eq = part.IndexOf('=');
-            var k = eq >= 0 ? part[..eq] : part;
-            if (k.Equals(key, StringComparison.Ordinal))
-                return eq >= 0 ? Uri.UnescapeDataString(part[(eq + 1)..]) : "";
+            foreach (var part in query.Split('&'))
+            {
+                int eq = part.IndexOf('=');
+                var k = eq >= 0 ? part[..eq] : part;
+                if (k.Equals(key, StringComparison.Ordinal))
+                {
+                    value = eq >= 0 ? Uri.UnescapeDataString(part[(eq + 1)..]) : "";
+                    return true;
+                }
+            }
+            return true;
         }
-        return null;
+        catch (UriFormatException)
+        {
+            return false;
+        }
     }
 
     private static async Task WriteResponseAsync(
@@ -289,15 +320,18 @@ public sealed class OverlayServer : IDisposable
 
     public void Dispose()
     {
-        var cts = Interlocked.Exchange(ref _cts, null);
-        if (cts == null) return;
-        try { cts.Cancel(); } catch { }
-        foreach (var listener in _listeners)
+        lock (_lifecycleLock)
         {
-            try { listener.Stop(); } catch { }
+            var cts = Interlocked.Exchange(ref _cts, null);
+            if (cts == null) return;
+            try { cts.Cancel(); } catch { }
+            foreach (var listener in _listeners)
+            {
+                try { listener.Stop(); } catch { }
+            }
+            _listeners.Clear();
+            cts.Dispose();
         }
-        _listeners.Clear();
-        cts.Dispose();
     }
 
     private const string Html = """
@@ -381,7 +415,7 @@ public sealed class OverlayServer : IDisposable
   .ly-vertical .hsep { height: 1px; background: rgba(255,255,255,0.18); margin: 4px 0; }
   .ly-vertical .vrow { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 1px 0; }
   /* Card */
-  .ly-card { width: 222px; }
+  .ly-card { min-width: 222px; }
   .ly-card .hero { display: flex; align-items: flex-end; justify-content: space-between; }
   .ly-card .hsep { height: 1px; background: rgba(255,255,255,0.18); margin: 6px 0 5px; }
   .ly-card .strip { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
@@ -413,9 +447,12 @@ public sealed class OverlayServer : IDisposable
     textStroke: 1.65, borderStrength: 0.36, textShadow: true, accentBar: true,
     showIcon: true, showLive: true, showSeason: true, showToken: true,
     showAvg: false, showLast: false, showBest: false, showTreasureHour: false,
-    showHeader: false, showLabels: true, pulseOnChest: true, syncObsStyle: true
+    showHeader: false, showLabels: true, pulseOnChest: true, dimWhenIdle: true, hideWhenIdle: false, syncObsStyle: true
   };
-  let statsState = { live: null, total: 0, avg: 0, last: null, best: 0, tokenChance: '0,000%', treasureHour: '', treasureHourLive: false };
+  let statsState = { live: null, total: 0, avg: 0, last: null, best: 0, tokenChance: '0,000%', treasureHour: '', treasureHourLive: false, treasureHourLabel: '' };
+  let lastStatsRaw = '';
+  let lastCfgRaw = '';
+  let ticking = false;
   let prevLive = null;
   let pulseTimer = null;
 
@@ -481,6 +518,10 @@ public sealed class OverlayServer : IDisposable
 
     const d = statsState;
     const isLive = d.live !== null && d.live !== undefined;
+    const effectiveOp = (!isLive && c.hideWhenIdle) ? 0
+      : (!isLive && c.dimWhenIdle !== false) ? Math.max(0.2, (c.hudOpacity ?? 0.98) * 0.78)
+      : (c.hudOpacity ?? 0.98);
+    root.setProperty('--hud-op', effectiveOp.toFixed(3));
     const liveStr = isLive ? String(d.live) : '—';
     const metrics = [];
     if (c.showSeason) metrics.push({ k: 'TEMP', v: (d.total||0).toLocaleString('pt-BR'), col: 'var(--text)' });
@@ -503,16 +544,17 @@ public sealed class OverlayServer : IDisposable
       const parts = [];
       if (c.showIcon || !c.showHeader) parts.push(iconHtml(20));
       if (c.showLive) parts.push(`<span class="num outlined" style="font-size:22px;color:var(--accent);margin-left:${c.showIcon||!c.showHeader?6:0}px">${esc(liveStr)}</span>`);
-      metrics.forEach((m, idx) => {
-        if (parts.length > 0 && (c.showLive || idx > 0 || c.showIcon)) parts.push(`<span class="pdot"></span>`);
+      metrics.forEach(m => {
+        if (parts.length > 0) parts.push(`<span class="pdot"></span>`);
         parts.push(`<span style="display:inline-flex;align-items:baseline;gap:4px">${c.showLabels?`<span class="tag outlined">${m.k}</span>`:''}<span class="num outlined" style="font-size:15.5px;color:${m.col}">${esc(m.v)}</span></span>`);
       });
       body = `${hdrHtml}<div class="ly-pill">${parts.join('')}</div>`;
     } else if (c.layout === 'micro') {
       let s = `${iconHtml(17)}`;
       if (c.showLive) s += `<span class="num outlined" style="font-size:20px;color:var(--accent);margin-left:5px">${esc(liveStr)}</span>`;
-      metrics.slice(0, 2).forEach(m => {
-        s += `<span class="outlined" style="margin:0 5px;color:var(--label);font-size:11px">·</span>`;
+      metrics.slice(0, 2).forEach((m, idx) => {
+        if (c.showLive || idx > 0 || c.showIcon || !c.showHeader)
+          s += `<span class="outlined" style="margin:0 5px;color:var(--label);font-size:11px">·</span>`;
         if (c.showLabels) s += `<span class="tag outlined" style="margin-right:3px">${m.k}</span>`;
         s += `<span class="num outlined" style="font-size:13.5px;color:${m.col}">${esc(m.v)}</span>`;
       });
@@ -526,13 +568,18 @@ public sealed class OverlayServer : IDisposable
       body = `${hdrHtml}<div class="ly-vertical">${top}${top && rows ? '<div class="hsep"></div>' : ''}${rows}</div>`;
     } else if (c.layout === 'card') {
       const rem = metrics.filter(m => m.k !== 'TEMP' && m.k !== 'HORA');
+      const hasHero = c.showIcon || c.showLive || c.showSeason;
+      const thTitle = d.treasureHourLabel || (d.treasureHourLive ? 'Hora do Tesouro AO VIVO' : 'Próxima Hora do Tesouro');
       const thHtml = (c.showTreasureHour && d.treasureHour)
-        ? `<div class="th-banner"><span class="outlined">${d.treasureHourLive?'Hora do Tesouro AO VIVO':'Próxima Hora do Tesouro'}</span><span class="num outlined" style="font-size:12.5px;color:${d.treasureHourLive?'var(--gem)':'var(--secondary)'}">${esc(d.treasureHour)}</span></div>`
+        ? `<div class="th-banner"><span class="outlined">${esc(thTitle)}</span><span class="num outlined" style="font-size:12.5px;color:${d.treasureHourLive?'var(--gem)':'var(--secondary)'}">${esc(d.treasureHour)}</span></div>`
         : '';
       const stripHtml = rem.length > 0
-        ? `<div class="hsep"></div><div class="strip">${rem.map(m => `<span style="display:inline-flex;align-items:baseline;gap:4px">${c.showLabels?`<span class="tag outlined">${m.k}</span>`:''}<span class="num outlined" style="font-size:13.5px;color:${m.col}">${esc(m.v)}</span></span>`).join('')}</div>`
+        ? `${(hasHero || thHtml)?'<div class="hsep"></div>':''}<div class="strip">${rem.map(m => `<span style="display:inline-flex;align-items:baseline;gap:4px">${c.showLabels?`<span class="tag outlined">${m.k}</span>`:''}<span class="num outlined" style="font-size:13.5px;color:${m.col}">${esc(m.v)}</span></span>`).join('')}</div>`
         : '';
-      body = `<div class="ly-card">${hdrHtml}<div class="hero"><div style="display:flex;align-items:center;gap:7px">${c.showIcon?iconHtml(28):''}${c.showLive?`<div>${c.showLabels?'<div class="tag outlined">NESTA PARTIDA</div>':''}<div class="num outlined" style="font-size:34px;color:var(--accent)">${esc(liveStr)}</div></div>`:''}</div>${c.showSeason?`<div style="text-align:right">${c.showLabels?'<div class="tag outlined">TEMPORADA</div>':''}<div class="num outlined" style="font-size:20px">${(d.total||0).toLocaleString('pt-BR')}</div></div>`:''}</div>${thHtml}${stripHtml}</div>`;
+      const heroHtml = hasHero
+        ? `<div class="hero"><div style="display:flex;align-items:center;gap:7px">${c.showIcon?iconHtml(28):''}${c.showLive?`<div>${c.showLabels?'<div class="tag outlined">NESTA PARTIDA</div>':''}<div class="num outlined" style="font-size:34px;color:var(--accent)">${esc(liveStr)}</div></div>`:''}</div>${c.showSeason?`<div style="text-align:right">${c.showLabels?'<div class="tag outlined">TEMPORADA</div>':''}<div class="num outlined" style="font-size:20px">${(d.total||0).toLocaleString('pt-BR')}</div></div>`:''}</div>`
+        : '';
+      body = `<div class="ly-card">${hdrHtml}${heroHtml}${thHtml}${stripHtml}</div>`;
     } else {
       // Tactical (default)
       const hasLeft = c.showIcon || c.showLive;
@@ -545,8 +592,13 @@ public sealed class OverlayServer : IDisposable
   }
 
   async function tick() {
+    if (ticking) return;
+    ticking = true;
     try {
-      const d = await (await fetch('/stats.json?' + Date.now())).json();
+      const raw = await (await fetch('/stats.json?' + Date.now())).text();
+      if (raw === lastStatsRaw) return;
+      lastStatsRaw = raw;
+      const d = JSON.parse(raw);
       const isLive = d.live !== null && d.live !== undefined;
       if (isLive && prevLive !== null && d.live > prevLive && cfgState.pulseOnChest !== false) {
         const wrap = document.getElementById('wrap');
@@ -561,12 +613,15 @@ public sealed class OverlayServer : IDisposable
       prevLive = isLive ? d.live : null;
       statsState = d;
       render();
-    } catch (e) {}
+    } catch (e) {} finally { ticking = false; }
   }
 
   async function cfg() {
     try {
-      cfgState = await (await fetch('/config.json?' + Date.now())).json();
+      const raw = await (await fetch('/config.json?' + Date.now())).text();
+      if (raw === lastCfgRaw) return;
+      lastCfgRaw = raw;
+      cfgState = JSON.parse(raw);
       render();
     } catch (e) {}
   }

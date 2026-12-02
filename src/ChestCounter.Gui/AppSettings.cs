@@ -26,31 +26,45 @@ public sealed class AppSettings
 public static class AppConfig
 {
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
+    private static readonly object Sync = new();
 
     public static string Path => System.IO.Path.Combine(
         AppChannel.DataDirectory, "app.json");
 
     public static AppSettings Load()
     {
-        try
+        lock (Sync)
         {
-            if (File.Exists(Path))
-                return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(Path)) ?? new();
+            try
+            {
+                if (File.Exists(Path))
+                {
+                    using var fs = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    return JsonSerializer.Deserialize<AppSettings>(fs) ?? new();
+                }
+            }
+            catch { }
+            return new();
         }
-        catch { }
-        return new();
     }
 
     public static void Save(AppSettings s)
     {
-        try
+        lock (Sync)
         {
-            var dir = System.IO.Path.GetDirectoryName(Path)!;
-            Directory.CreateDirectory(dir);
-            var tmp = Path + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(s, Options));
-            File.Move(tmp, Path, overwrite: true);
+            var tmp = Path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                var dir = System.IO.Path.GetDirectoryName(Path)!;
+                Directory.CreateDirectory(dir);
+                File.WriteAllText(tmp, JsonSerializer.Serialize(s, Options));
+                File.Move(tmp, Path, overwrite: true);
+            }
+            catch { }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
         }
-        catch { }
     }
 }

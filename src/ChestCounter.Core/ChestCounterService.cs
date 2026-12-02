@@ -11,41 +11,49 @@ public static class ChestCounterService
     public static string StatsPath => StatsStore.DefaultPath;
 
     // Start of the current (pirate / Treasure Hunters) season.
-    public static readonly DateTime SeasonStartUtc = new(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc);
+    public static readonly DateTime SeasonStartUtc = TreasureCatalog.SeasonStartUtc;
 
     // Official creator attribution shown across the app & overlays.
     public const string Credits = "master-yks";
     public const string Domain = "master-yks";
+
+    public static (string Text, bool Live, string Label) FormatTreasureHourStatus(DateTime utc)
+    {
+        var th = TreasureCatalog.CurrentOrNext(utc);
+        if (th == null) return ("", false, "");
+        bool thLive = TreasureCatalog.IsLive(th, utc);
+        var rem = (thLive ? th.EndUtc : th.StartUtc) - utc;
+        if (rem < TimeSpan.Zero) rem = TimeSpan.Zero;
+        string clock = rem.TotalHours >= 24
+            ? $"{(int)rem.TotalDays}d {rem.Hours:00}h"
+            : $"{(int)rem.TotalHours:00}:{rem.Minutes:00}:{rem.Seconds:00}";
+        string text = thLive ? $"★ {clock}" : clock;
+        string label = th.IsGrandFinale
+            ? (thLive ? "Última Hora AO VIVO (×10 Token)" : "Última Hora (×10 Token)")
+            : (thLive ? "Hora do Tesouro AO VIVO" : "Próxima Hora do Tesouro");
+        return (text, thLive, label);
+    }
 
     // Compact stats as JSON for the stream overlay; `live` = this-match count from OCR.
     public static string OverlayJson(LifetimeStats s, int? live = null)
     {
         var season = s.Over(SeasonStartUtc);
         long seasonLiveTotal = season.YourChests + Math.Max(0, live ?? 0);
-        double tokenProb = TreasureCatalog.ChanceOfAtLeastOne(137_500, seasonLiveTotal);
+        double tokenProb = TreasureCatalog.ChanceOfAtLeastOne(TreasureCatalog.TokenOneIn, seasonLiveTotal);
         string tokenChance = TreasureCatalog.FormatChance(tokenProb, highPrecision: true);
 
         int best = 0;
         MatchRecord? latest = null;
+        bool useSeasonScope = season.Matches > 0;
         foreach (var record in s.Records)
         {
+            if (useSeasonScope && record.Time < SeasonStartUtc) continue;
             best = Math.Max(best, record.You);
             if (latest is null || record.Time >= latest.Time) latest = record;
         }
         int? last = latest?.You;
         var now = DateTime.UtcNow;
-        var th = TreasureCatalog.CurrentOrNext(now);
-        bool thLive = th != null && TreasureCatalog.IsLive(th, now);
-        string thText = "";
-        if (th != null)
-        {
-            var rem = (thLive ? th.EndUtc : th.StartUtc) - now;
-            if (rem < TimeSpan.Zero) rem = TimeSpan.Zero;
-            string clock = rem.TotalHours >= 24
-                ? $"{(int)rem.TotalDays}d {rem.Hours:00}h"
-                : $"{(int)rem.TotalHours:00}:{rem.Minutes:00}:{rem.Seconds:00}";
-            thText = thLive ? $"★ {clock}" : clock;
-        }
+        var (thText, thLive, thLabel) = FormatTreasureHourStatus(now);
 
         var dto = new
         {
@@ -59,12 +67,14 @@ public static class ChestCounterService
             tokenChance,
             treasureHour = thText,
             treasureHourLive = thLive,
+            treasureHourLabel = thLabel,
             domain = Credits,
         };
         return System.Text.Json.JsonSerializer.Serialize(dto);
     }
 
     public static LifetimeStats LoadStats() => StatsStore.Load(StatsPath);
+    private static LifetimeStats LoadStatsStrict() => StatsStore.Load(StatsPath, throwOnReadError: true);
 
     // The GUI and the headless counter may finish scanning the same match concurrently.
     private static readonly Mutex StatsWriter = new(false, $@"Local\{AppChannel.Name}StatsWriter");
@@ -116,7 +126,7 @@ public static class ChestCounterService
             var batch = ReplayScanner.Prepare(files, LoadStats(), onProgress);
             return WithWriter(() =>
             {
-                var stats = LoadStats();
+                var stats = LoadStatsStrict();
                 var run = ReplayScanner.Apply(batch, stats);
                 if (run.Parsed > 0 || run.RescuedViaOcr > 0 || batch.Items.Any(i => i.Kind == ReplayScanner.OutcomeKind.AbandonedIncomplete))
                 {
@@ -138,7 +148,7 @@ public static class ChestCounterService
         int liveChests,
         string? replayFileName) => WithWriter(() =>
     {
-        var stats = LoadStats();
+        var stats = LoadStatsStrict();
         var run = new RunReport { Total = 1, Parsed = 1 };
 
         if (!string.IsNullOrWhiteSpace(playlist) && !ReplayScanner.IsCountedPlaylist(playlist))

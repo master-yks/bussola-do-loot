@@ -20,7 +20,8 @@ public readonly record struct OverlayStatsSnapshot(
     long SeasonTotal,
     string TokenChance,
     string TreasureHourText,
-    bool TreasureHourLive);
+    bool TreasureHourLive,
+    string TreasureHourLabel = "");
 
 /// <summary>
 /// Shared, pixel-accurate HUD renderer used both by the floating in-game overlay window
@@ -38,6 +39,8 @@ public sealed class OverlayHudView : Grid
     private static readonly SolidColorBrush StrokeDarkBrush = Freeze(new(Color.FromArgb(0xEE, 0x04, 0x06, 0x0B)));
     private static readonly SolidColorBrush DividerBrush = Freeze(new(Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF)));
     private static readonly SolidColorBrush GemHotBrush = Freeze(new(Color.FromRgb(0xFF, 0x4D, 0x73)));
+    private static readonly SolidColorBrush CardBannerBgBrush = Freeze(new(Color.FromArgb(0x38, 0xFF, 0x3D, 0x6B)));
+    private static readonly SolidColorBrush CardBannerBorderBrush = Freeze(new(Color.FromArgb(0x55, 0xFF, 0x3D, 0x6B)));
     private static BitmapImage? SharedChestImage;
 
     private readonly ScaleTransform _layoutScale = new(1.0, 1.0);
@@ -58,12 +61,13 @@ public sealed class OverlayHudView : Grid
     private int? _liveCount;
     private bool _locked;
     private bool _toastActive;
+    private string _lastVisualKey = "";
 
     public bool IsPreview { get; set; }
 
     public OverlayHudView()
     {
-        Margin = new Thickness(8);
+        Margin = new Thickness(12);
         HorizontalAlignment = HorizontalAlignment.Left;
         VerticalAlignment = VerticalAlignment.Top;
         LayoutTransform = _layoutScale;
@@ -189,27 +193,30 @@ public sealed class OverlayHudView : Grid
         return SharedChestImage;
     }
 
-    public void ApplySettings(OverlaySettings settings)
-    {
-        _settings = settings.Clone();
-        _settings.Normalize();
-        RebuildVisuals();
-    }
+    public void ApplySettings(OverlaySettings settings) =>
+        UpdateState(settings, null, _liveCount, allowPulse: false);
 
-    public void SetLive(int? n, bool allowPulse = true)
+    public void SetLive(int? n, bool allowPulse = true) =>
+        UpdateState(null, null, n, allowPulse);
+
+    public void SetStats(OverlayStatsSnapshot snapshot) =>
+        UpdateState(null, snapshot, _liveCount, allowPulse: false);
+
+    public void UpdateState(OverlaySettings? settings, OverlayStatsSnapshot? snapshot, int? live, bool allowPulse = false)
     {
         int? prev = _liveCount;
-        _liveCount = n;
-        RebuildVisuals();
+        if (settings != null)
+        {
+            _settings = settings.Clone();
+            _settings.Normalize();
+        }
+        if (snapshot is { } s) _stats = s;
+        _liveCount = live;
 
-        if (allowPulse && _settings.PulseOnChest && prev.HasValue && n.HasValue && n.Value > prev.Value)
-            TriggerSimulatedPulse(n.Value - prev.Value);
-    }
+        RebuildVisualsIfNeeded();
 
-    public void SetStats(OverlayStatsSnapshot snapshot)
-    {
-        _stats = snapshot;
-        RebuildVisuals();
+        if (allowPulse && _settings.PulseOnChest && prev.HasValue && live.HasValue && live.Value > prev.Value)
+            TriggerSimulatedPulse(live.Value - prev.Value);
     }
 
     public void SetLockedState(bool locked, bool showTransientToast = false)
@@ -224,6 +231,7 @@ public sealed class OverlayHudView : Grid
             _toastTimer.Stop();
             _toastTimer.Start();
         }
+        _lastVisualKey = "";
         RebuildVisuals();
     }
 
@@ -285,6 +293,31 @@ public sealed class OverlayHudView : Grid
             baseOp *= 0.78;
 
         Opacity = Math.Clamp(baseOp, 0.20, 1.0);
+    }
+
+    private void RebuildVisualsIfNeeded()
+    {
+        var s = _settings;
+        string thKey = s.ShowTreasureHour ? $"{_stats.TreasureHourText}|{_stats.TreasureHourLive}|{_stats.TreasureHourLabel}" : "";
+        string key = string.Join('|',
+            s.Layout, s.Chrome, s.FontStyle, s.Accent, s.SecondaryAccent, s.BackgroundHex, s.TextHex,
+            s.Title, s.BgOpacity, s.HudOpacity, s.Scale, s.TextStroke, s.BorderStrength,
+            s.TextShadow, s.AccentBar, s.ShowIcon, s.ShowLive, s.ShowSeason, s.ShowToken,
+            s.ShowAvg, s.ShowLast, s.ShowBest, s.ShowTreasureHour, s.ShowHeader, s.ShowLabels,
+            s.DimWhenIdle, s.HideWhenIdle, _locked, IsPreview, _liveCount?.ToString() ?? "null",
+            s.ShowSeason ? _stats.SeasonTotal : 0,
+            s.ShowToken ? _stats.TokenChance : "",
+            s.ShowAvg ? _stats.Avg : 0,
+            s.ShowLast ? _stats.Last : null,
+            s.ShowBest ? _stats.Best : 0,
+            thKey);
+        if (key == _lastVisualKey)
+        {
+            UpdateEffectiveOpacity();
+            return;
+        }
+        _lastVisualKey = key;
+        RebuildVisuals();
     }
 
     private void RebuildVisuals()
@@ -426,22 +459,22 @@ public sealed class OverlayHudView : Grid
         }
     }
 
-    private List<(string ShortTag, string FullTag, string Value, Brush ValueBrush)> BuildSecondaryMetrics(
+    private List<(string ShortTag, string Value, Brush ValueBrush)> BuildSecondaryMetrics(
         Brush textBrush, Brush secondaryBrush, Brush accentBrush)
     {
-        var list = new List<(string, string, string, Brush)>(6);
+        var list = new List<(string, string, Brush)>(6);
         if (_settings.ShowSeason)
-            list.Add(("TEMP", "Temporada", _stats.SeasonTotal.ToString("N0"), textBrush));
+            list.Add(("TEMP", _stats.SeasonTotal.ToString("N0"), textBrush));
         if (_settings.ShowToken)
-            list.Add(("TOKEN", "Token Pirata", _stats.TokenChance, secondaryBrush));
+            list.Add(("TOKEN", _stats.TokenChance, secondaryBrush));
         if (_settings.ShowAvg)
-            list.Add(("MÉD", "Média", _stats.Avg.ToString("F1"), textBrush));
+            list.Add(("MÉD", _stats.Avg.ToString("F1"), textBrush));
         if (_settings.ShowLast)
-            list.Add(("ÚLT", "Última", _stats.Last?.ToString() ?? "—", textBrush));
+            list.Add(("ÚLT", _stats.Last?.ToString() ?? "—", textBrush));
         if (_settings.ShowBest)
-            list.Add(("MÁX", "Recorde", _stats.Best.ToString(), accentBrush));
+            list.Add(("MÁX", _stats.Best.ToString(), accentBrush));
         if (_settings.ShowTreasureHour && !string.IsNullOrWhiteSpace(_stats.TreasureHourText))
-            list.Add(("HORA", "Hora Tesouro", _stats.TreasureHourText, _stats.TreasureHourLive ? GemHotBrush : secondaryBrush));
+            list.Add(("HORA", _stats.TreasureHourText, _stats.TreasureHourLive ? GemHotBrush : secondaryBrush));
         return list;
     }
 
@@ -558,7 +591,7 @@ public sealed class OverlayHudView : Grid
     // ==================== 1. TACTICAL LAYOUT (FORTNITE NATIVE DEFAULT) ====================
     private UIElement BuildTacticalLayout(
         FontFamily numFont, Brush accentBrush, Brush textBrush, Brush labelBrush,
-        List<(string ShortTag, string FullTag, string Value, Brush ValueBrush)> metrics)
+        List<(string ShortTag, string Value, Brush ValueBrush)> metrics)
     {
         var outer = new StackPanel { Margin = GetAdaptivePadding(11, 5.5) };
         if (_settings.ShowHeader)
@@ -657,7 +690,7 @@ public sealed class OverlayHudView : Grid
     // ==================== 2. PILL LAYOUT (SINGLE-LINE MINIMALIST BAR) ====================
     private UIElement BuildPillLayout(
         FontFamily numFont, Brush accentBrush, Brush textBrush, Brush labelBrush,
-        List<(string ShortTag, string FullTag, string Value, Brush ValueBrush)> metrics)
+        List<(string ShortTag, string Value, Brush ValueBrush)> metrics)
     {
         var outer = new StackPanel { Margin = GetAdaptivePadding(11, 4.5) };
         if (_settings.ShowHeader)
@@ -678,7 +711,7 @@ public sealed class OverlayHudView : Grid
             bar.Children.Add(liveVal);
             needSep = true;
         }
-        else if (_settings.ShowIcon)
+        else if (_settings.ShowIcon || !_settings.ShowHeader)
         {
             needSep = true;
         }
@@ -717,7 +750,7 @@ public sealed class OverlayHudView : Grid
     // ==================== 3. MICRO LAYOUT (ESPORTS ULTRA-COMPACT) ====================
     private UIElement BuildMicroLayout(
         FontFamily numFont, Brush accentBrush, Brush textBrush, Brush labelBrush,
-        List<(string ShortTag, string FullTag, string Value, Brush ValueBrush)> metrics)
+        List<(string ShortTag, string Value, Brush ValueBrush)> metrics)
     {
         var bar = new StackPanel
         {
@@ -764,7 +797,7 @@ public sealed class OverlayHudView : Grid
     // ==================== 4. VERTICAL LAYOUT (SIDE EDGE STACK) ====================
     private UIElement BuildVerticalLayout(
         FontFamily numFont, Brush accentBrush, Brush textBrush, Brush labelBrush,
-        List<(string ShortTag, string FullTag, string Value, Brush ValueBrush)> metrics)
+        List<(string ShortTag, string Value, Brush ValueBrush)> metrics)
     {
         var stack = new StackPanel
         {
@@ -832,7 +865,7 @@ public sealed class OverlayHudView : Grid
     // ==================== 5. CARD LAYOUT (STREAMER / COMPLETE GLASS PANEL) ====================
     private UIElement BuildCardLayout(
         FontFamily numFont, Brush accentBrush, Brush secondaryBrush, Brush textBrush, Brush labelBrush,
-        List<(string ShortTag, string FullTag, string Value, Brush ValueBrush)> metrics)
+        List<(string ShortTag, string Value, Brush ValueBrush)> metrics)
     {
         var card = new StackPanel
         {
@@ -843,84 +876,95 @@ public sealed class OverlayHudView : Grid
         if (_settings.ShowHeader)
             card.Children.Add(BuildOptionalHeader(textBrush, labelBrush));
 
-        var hero = new Grid { Margin = new Thickness(0, _settings.ShowHeader ? 1 : 0, 0, 0) };
-        hero.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        hero.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        var leftHero = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        if (_settings.ShowIcon)
+        bool hasHero = _settings.ShowIcon || _settings.ShowLive || _settings.ShowSeason;
+        var remaining = new List<(string ShortTag, string Value, Brush ValueBrush)>(metrics);
+        if (hasHero)
         {
-            var icon = BuildIconWithStatusDot(28);
-            if (icon is FrameworkElement fe) fe.Margin = new Thickness(0, 0, 7, 0);
-            leftHero.Children.Add(icon);
-        }
+            var hero = new Grid { Margin = new Thickness(0, _settings.ShowHeader ? 1 : 0, 0, 0) };
+            hero.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hero.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        if (_settings.ShowLive)
-        {
-            var ls = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            if (_settings.ShowLabels)
+            var leftHero = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            if (_settings.ShowIcon)
             {
-                var lLbl = MakeText("NESTA PARTIDA", FontModern, 7.8, FontWeights.Bold, labelBrush, 0.65);
-                lLbl.Margin = new Thickness(0, 0, 0, -3);
-                ls.Children.Add(lLbl);
+                var icon = BuildIconWithStatusDot(28);
+                if (icon is FrameworkElement fe) fe.Margin = new Thickness(0, 0, 7, 0);
+                leftHero.Children.Add(icon);
             }
-            ls.Children.Add(MakeText(_liveCount?.ToString() ?? "—", numFont, 33, FontWeights.Bold, accentBrush, 1.0));
-            leftHero.Children.Add(ls);
-        }
-        hero.Children.Add(leftHero);
 
-        var remaining = new List<(string ShortTag, string FullTag, string Value, Brush ValueBrush)>(metrics);
-        if (_settings.ShowSeason)
-        {
-            remaining.RemoveAll(x => x.ShortTag == "TEMP");
-            var rs = new StackPanel { HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom };
-            if (_settings.ShowLabels)
+            if (_settings.ShowLive)
             {
-                var sLbl = MakeText("TEMPORADA", FontModern, 7.8, FontWeights.Bold, labelBrush, 0.65);
-                sLbl.HorizontalAlignment = HorizontalAlignment.Right;
-                sLbl.Margin = new Thickness(0, 0, 0, -2);
-                rs.Children.Add(sLbl);
+                var ls = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                if (_settings.ShowLabels)
+                {
+                    var lLbl = MakeText("NESTA PARTIDA", FontModern, 7.8, FontWeights.Bold, labelBrush, 0.65);
+                    lLbl.Margin = new Thickness(0, 0, 0, -3);
+                    ls.Children.Add(lLbl);
+                }
+                ls.Children.Add(MakeText(_liveCount?.ToString() ?? "—", numFont, 33, FontWeights.Bold, accentBrush, 1.0));
+                leftHero.Children.Add(ls);
             }
-            var sVal = MakeText(_stats.SeasonTotal.ToString("N0"), numFont, 19.5, FontWeights.Bold, textBrush, 0.85);
-            sVal.HorizontalAlignment = HorizontalAlignment.Right;
-            rs.Children.Add(sVal);
-            Grid.SetColumn(rs, 1);
-            hero.Children.Add(rs);
+            hero.Children.Add(leftHero);
+
+            if (_settings.ShowSeason)
+            {
+                remaining.RemoveAll(x => x.ShortTag == "TEMP");
+                var rs = new StackPanel { HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom };
+                if (_settings.ShowLabels)
+                {
+                    var sLbl = MakeText("TEMPORADA", FontModern, 7.8, FontWeights.Bold, labelBrush, 0.65);
+                    sLbl.HorizontalAlignment = HorizontalAlignment.Right;
+                    sLbl.Margin = new Thickness(0, 0, 0, -2);
+                    rs.Children.Add(sLbl);
+                }
+                var sVal = MakeText(_stats.SeasonTotal.ToString("N0"), numFont, 19.5, FontWeights.Bold, textBrush, 0.85);
+                sVal.HorizontalAlignment = HorizontalAlignment.Right;
+                rs.Children.Add(sVal);
+                Grid.SetColumn(rs, 1);
+                hero.Children.Add(rs);
+            }
+
+            card.Children.Add(hero);
         }
 
-        card.Children.Add(hero);
-
-        if (_settings.ShowTreasureHour && !string.IsNullOrWhiteSpace(_stats.TreasureHourText))
+        bool hasTh = _settings.ShowTreasureHour && !string.IsNullOrWhiteSpace(_stats.TreasureHourText);
+        if (hasTh)
         {
             remaining.RemoveAll(x => x.ShortTag == "HORA");
             var thBorder = new Border
             {
                 CornerRadius = new CornerRadius(5),
                 Padding = new Thickness(7, 2.5, 7, 2.5),
-                Margin = new Thickness(0, 5, 0, 0),
-                Background = Freeze(new(Color.FromArgb(0x38, 0xFF, 0x3D, 0x6B))),
-                BorderBrush = Freeze(new(Color.FromArgb(0x55, 0xFF, 0x3D, 0x6B))),
+                Margin = new Thickness(0, hasHero ? 5 : 0, 0, 0),
+                Background = CardBannerBgBrush,
+                BorderBrush = CardBannerBorderBrush,
                 BorderThickness = new Thickness(1),
             };
             var thRow = new DockPanel();
             var thVal = MakeText(_stats.TreasureHourText, numFont, 12.0, FontWeights.Bold,
                 _stats.TreasureHourLive ? GemHotBrush : secondaryBrush, 0.75);
+            thVal.Margin = new Thickness(8, 0, 0, 0);
             DockPanel.SetDock(thVal, Dock.Right);
             thRow.Children.Add(thVal);
-            thRow.Children.Add(MakeText(_stats.TreasureHourLive ? "Hora do Tesouro AO VIVO" : "Próxima Hora do Tesouro",
-                FontModern, 9.0, FontWeights.SemiBold, textBrush, 0.65));
+            string thLabel = !string.IsNullOrWhiteSpace(_stats.TreasureHourLabel)
+                ? _stats.TreasureHourLabel
+                : (_stats.TreasureHourLive ? "Hora do Tesouro AO VIVO" : "Próxima Hora do Tesouro");
+            thRow.Children.Add(MakeText(thLabel, FontModern, 9.0, FontWeights.SemiBold, textBrush, 0.65));
             thBorder.Child = thRow;
             card.Children.Add(thBorder);
         }
 
         if (remaining.Count > 0)
         {
-            card.Children.Add(new Border
+            if (hasHero || hasTh)
             {
-                Height = 1,
-                Background = DividerBrush,
-                Margin = new Thickness(0, 5, 0, 4),
-            });
+                card.Children.Add(new Border
+                {
+                    Height = 1,
+                    Background = DividerBrush,
+                    Margin = new Thickness(0, 5, 0, 4),
+                });
+            }
 
             var strip = new Grid();
             for (int i = 0; i < remaining.Count; i++)

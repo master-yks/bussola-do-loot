@@ -21,6 +21,19 @@ internal static partial class ChestPopup
 
     internal static bool HasExperience(string line) => Experience().IsMatch(line);
 
+    internal static bool HasMultiplierHint(IEnumerable<string> lines)
+    {
+        foreach (var line in lines)
+        {
+            var stripped = Experience().Replace(line, "");
+            if (stripped.Contains('x', StringComparison.OrdinalIgnoreCase)
+                || stripped.Contains('×')
+                || stripped.Contains('*'))
+                return true;
+        }
+        return false;
+    }
+
     internal static int Count(IEnumerable<string> lines)
     {
         int total = 0;

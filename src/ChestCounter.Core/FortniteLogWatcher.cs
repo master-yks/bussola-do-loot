@@ -18,6 +18,9 @@ public sealed class FortniteLogWatcher
         "FortniteGame", "Saved", "Logs", "FortniteGame.log");
 
     private readonly string _logPath;
+    private readonly object _sync = new();
+    private readonly MemoryStream _carry = new();
+    private byte[] _readBuffer = new byte[65536];
     private long _lastOffset;
     private DateTime _lastCreationUtc = DateTime.MinValue;
 
@@ -29,6 +32,12 @@ public sealed class FortniteLogWatcher
     public DateTime LastDemoStoppedUtc { get; private set; } = DateTime.MinValue;
     public bool IsInMatch { get; private set; }
     public bool IsPlayAgainActive { get; private set; }
+
+    public FortniteMatchSnapshot GetSnapshot()
+    {
+        lock (_sync)
+            return new FortniteMatchSnapshot(CurrentSessionId, CurrentPlaylistId, CurrentMatchStartUtc, LastDemoStoppedUtc);
+    }
 
     public event Action<FortniteMatchSnapshot>? MatchStarted;
     public event Action<FortniteMatchSnapshot>? DemoRecordingStarted;
@@ -44,71 +53,87 @@ public sealed class FortniteLogWatcher
     // Reconstructs current match/session state from an already-running Fortnite session without firing past events.
     public void CatchUpExistingLog(bool isFortniteRunning)
     {
-        ResetState();
-        try
+        lock (_sync)
         {
-            var fi = new FileInfo(_logPath);
-            if (!fi.Exists) return;
-
-            _lastCreationUtc = fi.CreationTimeUtc;
-            if (!isFortniteRunning)
+            ResetState();
+            try
             {
-                _lastOffset = fi.Length;
-                return;
+                var fi = new FileInfo(_logPath);
+                if (!fi.Exists) return;
+
+                _lastCreationUtc = fi.CreationTimeUtc;
+                if (!isFortniteRunning)
+                {
+                    _lastOffset = fi.Length;
+                    return;
+                }
+
+                using var fs = OpenSharedRead(_logPath);
+                long len = fs.Length;
+                // Reading at most the last 32 MB is more than enough to cover hours of gameplay and takes ~15ms.
+                long startPos = Math.Max(0, len - 32L * 1024 * 1024);
+                fs.Seek(startPos, SeekOrigin.Begin);
+
+                long consumed = ReadCompleteLines(fs, startPos, skipFirstPartialLine: startPos > 0, fireEvents: false);
+                _lastOffset = consumed;
             }
-
-            using var fs = OpenSharedRead(_logPath);
-            long len = fs.Length;
-            // Reading at most the last 32 MB is more than enough to cover hours of gameplay and takes ~15ms.
-            long startPos = Math.Max(0, len - 32L * 1024 * 1024);
-            fs.Seek(startPos, SeekOrigin.Begin);
-
-            long consumed = ReadCompleteLines(fs, startPos, skipFirstPartialLine: startPos > 0, fireEvents: false);
-            _lastOffset = consumed;
-        }
-        catch
-        {
-            // Log file may not exist yet or be mid-rotation; Poll() will pick it up cleanly.
+            catch
+            {
+                // Log file may not exist yet or be mid-rotation; Poll() will pick it up cleanly.
+            }
         }
     }
 
     // Reads any newly appended complete lines since the last poll and raises lifecycle events.
     public void Poll()
     {
-        try
+        List<Action>? deferredEvents = null;
+        lock (_sync)
         {
-            var fi = new FileInfo(_logPath);
-            if (!fi.Exists) return;
-
-            // Detect log truncation / rotation when Fortnite restarts
-            if (fi.Length < _lastOffset || (_lastCreationUtc != DateTime.MinValue && fi.CreationTimeUtc != _lastCreationUtc))
+            try
             {
-                ResetState();
-                _lastOffset = 0;
+                var fi = new FileInfo(_logPath);
+                if (!fi.Exists) return;
+
+                // Detect log truncation / rotation when Fortnite restarts
+                if (fi.Length < _lastOffset || (_lastCreationUtc != DateTime.MinValue && fi.CreationTimeUtc != _lastCreationUtc))
+                {
+                    ResetState();
+                    _lastOffset = 0;
+                }
+                _lastCreationUtc = fi.CreationTimeUtc;
+
+                if (fi.Length == _lastOffset) return;
+
+                using var fs = OpenSharedRead(_logPath);
+                if (fs.Length < _lastOffset)
+                {
+                    ResetState();
+                    _lastOffset = 0;
+                }
+                if (fs.Length == _lastOffset) return;
+
+                fs.Seek(_lastOffset, SeekOrigin.Begin);
+                deferredEvents = new List<Action>();
+                _lastOffset = ReadCompleteLines(fs, _lastOffset, skipFirstPartialLine: false, fireEvents: true, deferredEvents);
             }
-            _lastCreationUtc = fi.CreationTimeUtc;
-
-            if (fi.Length == _lastOffset) return;
-
-            using var fs = OpenSharedRead(_logPath);
-            if (fs.Length < _lastOffset)
+            catch
             {
-                ResetState();
-                _lastOffset = 0;
+                // Ignore transient sharing/rotation races; next 200ms poll retries from _lastOffset.
             }
-            if (fs.Length == _lastOffset) return;
-
-            fs.Seek(_lastOffset, SeekOrigin.Begin);
-            _lastOffset = ReadCompleteLines(fs, _lastOffset, skipFirstPartialLine: false, fireEvents: true);
         }
-        catch
+
+        if (deferredEvents != null)
         {
-            // Ignore transient sharing/rotation races; next 200ms poll retries from _lastOffset.
+            foreach (var ev in deferredEvents) ev();
         }
     }
 
     // Feed a single log line directly (also used by deterministic unit/integration verification).
-    public void ProcessLine(string line, bool fireEvents)
+    public void ProcessLine(string line, bool fireEvents) =>
+        ProcessLineInternal(line, fireEvents, deferredEvents: null);
+
+    private void ProcessLineInternal(string line, bool fireEvents, List<Action>? deferredEvents)
     {
         if (string.IsNullOrEmpty(line)) return;
 
@@ -123,6 +148,12 @@ public sealed class FortniteLogWatcher
             && !line.Contains("EncryptionToken=", StringComparison.Ordinal))
         {
             return;
+        }
+
+        void Emit(Action action)
+        {
+            if (deferredEvents != null) deferredEvents.Add(action);
+            else action();
         }
 
         DateTime lineUtc = TryParseUtcTimestamp(line, out var parsedUtc) ? parsedUtc : DateTime.UtcNow;
@@ -166,7 +197,10 @@ public sealed class FortniteLogWatcher
                 IsInMatch = true;
                 IsPlayAgainActive = false;
                 if (fireEvents)
-                    MatchStarted?.Invoke(new FortniteMatchSnapshot(CurrentSessionId, CurrentPlaylistId, CurrentMatchStartUtc, lineUtc));
+                {
+                    var snap = new FortniteMatchSnapshot(CurrentSessionId, CurrentPlaylistId, CurrentMatchStartUtc, lineUtc);
+                    Emit(() => MatchStarted?.Invoke(snap));
+                }
             }
             return;
         }
@@ -186,7 +220,10 @@ public sealed class FortniteLogWatcher
             IsInMatch = true;
             IsPlayAgainActive = false;
             if (fireEvents)
-                DemoRecordingStarted?.Invoke(new FortniteMatchSnapshot(CurrentSessionId, CurrentPlaylistId, CurrentMatchStartUtc, lineUtc));
+            {
+                var snap = new FortniteMatchSnapshot(CurrentSessionId, CurrentPlaylistId, CurrentMatchStartUtc, lineUtc);
+                Emit(() => DemoRecordingStarted?.Invoke(snap));
+            }
             return;
         }
 
@@ -206,11 +243,12 @@ public sealed class FortniteLogWatcher
                     IsPlayAgainActive = true;
                     if (fireEvents)
                     {
-                        PlayAgainTriggered?.Invoke(new FortniteMatchSnapshot(
+                        var snap = new FortniteMatchSnapshot(
                             CurrentSessionId,
                             CurrentPlaylistId,
                             CurrentMatchStartUtc != DateTime.MinValue ? CurrentMatchStartUtc : lineUtc,
-                            lineUtc));
+                            lineUtc);
+                        Emit(() => PlayAgainTriggered?.Invoke(snap));
                     }
                 }
                 return;
@@ -223,8 +261,9 @@ public sealed class FortniteLogWatcher
             IsInMatch = false;
             IsPlayAgainActive = false;
             CurrentSessionId = null;
+            CurrentPlaylistId = null;
             if (fireEvents)
-                ReturnedToLobby?.Invoke();
+                Emit(() => ReturnedToLobby?.Invoke());
             return;
         }
 
@@ -236,7 +275,7 @@ public sealed class FortniteLogWatcher
             IsPlayAgainActive = false;
             CurrentSessionId = null;
             if (fireEvents)
-                DemoStopped?.Invoke(lineUtc);
+                Emit(() => DemoStopped?.Invoke(lineUtc));
         }
     }
 
@@ -280,54 +319,68 @@ public sealed class FortniteLogWatcher
         bufferSize: 32768,
         FileOptions.SequentialScan);
 
-    private long ReadCompleteLines(FileStream fs, long baseOffset, bool skipFirstPartialLine, bool fireEvents)
+    private static bool ContainsAnyKeyword(ReadOnlySpan<byte> utf8Line) =>
+        utf8Line.IndexOf("LogIGMWidgets"u8) >= 0
+        || utf8Line.IndexOf("LogDemo"u8) >= 0
+        || utf8Line.IndexOf("Metadata set :"u8) >= 0
+        || utf8Line.IndexOf("OnRep_CurrentPlaylistInfo"u8) >= 0
+        || utf8Line.IndexOf("BarrierId=[ReadyUp]"u8) >= 0
+        || utf8Line.IndexOf("Starting matchmaking attempt"u8) >= 0
+        || utf8Line.IndexOf("ReturnToMainMenu"u8) >= 0
+        || utf8Line.IndexOf("EncryptionToken="u8) >= 0;
+
+    private long ReadCompleteLines(FileStream fs, long baseOffset, bool skipFirstPartialLine, bool fireEvents, List<Action>? deferredEvents = null)
     {
         long remaining = fs.Length - baseOffset;
         if (remaining <= 0) return baseOffset;
 
+        int desiredBuf = (int)Math.Clamp(remaining, 65536, 1024 * 1024);
+        if (_readBuffer.Length < desiredBuf) _readBuffer = new byte[desiredBuf];
+
         long consumed = baseOffset;
         long chunkOffset = baseOffset;
-        byte[] buffer = new byte[Math.Min(remaining, 1024 * 1024)];
-        using var carry = new MemoryStream();
+        _carry.SetLength(0);
         bool skippingFirst = skipFirstPartialLine;
 
         while (true)
         {
-            int read = fs.Read(buffer, 0, buffer.Length);
+            int read = fs.Read(_readBuffer, 0, _readBuffer.Length);
             if (read <= 0) break;
 
             int lineStart = 0;
             for (int i = 0; i < read; i++)
             {
-                if (buffer[i] != (byte)'\n') continue;
+                if (_readBuffer[i] != (byte)'\n') continue;
 
                 int segLen = i - lineStart;
                 if (skippingFirst)
                 {
                     skippingFirst = false;
-                    carry.SetLength(0);
+                    _carry.SetLength(0);
                 }
-                else if (carry.Length == 0)
+                else if (_carry.Length == 0)
                 {
-                    int trimLen = segLen > 0 && buffer[lineStart + segLen - 1] == (byte)'\r' ? segLen - 1 : segLen;
+                    int trimLen = segLen > 0 && _readBuffer[lineStart + segLen - 1] == (byte)'\r' ? segLen - 1 : segLen;
                     if (trimLen > 0)
                     {
-                        string line = System.Text.Encoding.UTF8.GetString(buffer, lineStart, trimLen);
-                        ProcessLine(line, fireEvents);
+                        var span = _readBuffer.AsSpan(lineStart, trimLen);
+                        if (ContainsAnyKeyword(span))
+                            ProcessLineInternal(System.Text.Encoding.UTF8.GetString(span), fireEvents, deferredEvents);
                     }
                 }
                 else
                 {
-                    if (segLen > 0) carry.Write(buffer, lineStart, segLen);
-                    byte[] full = carry.GetBuffer();
-                    int fullLen = (int)carry.Length;
+                    if (segLen > 0) _carry.Write(_readBuffer, lineStart, segLen);
+                    byte[] full = _carry.GetBuffer();
+                    int fullLen = (int)_carry.Length;
                     if (fullLen > 0 && full[fullLen - 1] == (byte)'\r') fullLen--;
                     if (fullLen > 0)
                     {
-                        string line = System.Text.Encoding.UTF8.GetString(full, 0, fullLen);
-                        ProcessLine(line, fireEvents);
+                        var span = full.AsSpan(0, fullLen);
+                        if (ContainsAnyKeyword(span))
+                            ProcessLineInternal(System.Text.Encoding.UTF8.GetString(span), fireEvents, deferredEvents);
                     }
-                    carry.SetLength(0);
+                    _carry.SetLength(0);
                 }
 
                 consumed = chunkOffset + i + 1;
@@ -336,12 +389,13 @@ public sealed class FortniteLogWatcher
 
             if (lineStart < read && !skippingFirst)
             {
-                carry.Write(buffer, lineStart, read - lineStart);
+                _carry.Write(_readBuffer, lineStart, read - lineStart);
             }
 
             chunkOffset += read;
         }
 
+        _carry.SetLength(0);
         return consumed;
     }
 

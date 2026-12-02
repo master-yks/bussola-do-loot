@@ -92,6 +92,7 @@ public partial class IslandPlanner : UserControl
     }
     private void RefreshLayers()
     {
+        Map.InvalidateLayerCache();
         int count = Map.Data.Layers.Where(l => Map.VisibleLayers.Contains(l.Id)).Sum(l => l.Points.Length);
         LayerSummary.Text = $"{Map.VisibleLayers.Count} de {Map.Data.Layers.Length} camadas  ·  {count:N0} pontos";
         InfoCard.Visibility = Visibility.Collapsed;
@@ -262,6 +263,21 @@ public partial class IslandPlanner : UserControl
                 DockPanel.SetDock(move, Dock.Right);
                 row.Children.Add(move);
             }
+            var remove = new Button
+            {
+                Content = "×", Style = (Style)FindResource("Quiet"),
+                Width = 24, Padding = new Thickness(0), Margin = new Thickness(2, 1, 0, 1),
+                ToolTip = $"Remover parada {index + 1}"
+            };
+            AutomationProperties.SetName(remove, (string)remove.ToolTip);
+            remove.Click += (_, _) =>
+            {
+                var stops = Map.Route.ToList();
+                stops.RemoveAt(index);
+                Map.ReplaceRoute(stops);
+            };
+            DockPanel.SetDock(remove, Dock.Right);
+            row.Children.Add(remove);
             row.Children.Add(button);
             StopList.Children.Add(row);
         }
@@ -295,11 +311,13 @@ public partial class IslandPlanner : UserControl
         using (var dc = visual.RenderOpen())
         {
             dc.DrawRectangle((Brush)FindResource("Bg"), null, new Rect(0, 0, width, height + 86));
+            double ppd = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+            if (ppd <= 0) ppd = 1.0;
             void Caption(string value, double size, string brush, double y)
             {
                 var type = new Typeface((FontFamily)FindResource("Body"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
                 var text = new FormattedText(value, CultureInfo.CurrentCulture, FlowDirection.LeftToRight, type, size,
-                    (Brush)FindResource(brush), 1) { MaxTextWidth = Math.Max(1, width - 24), MaxLineCount = 1, Trimming = TextTrimming.CharacterEllipsis };
+                    (Brush)FindResource(brush), ppd) { MaxTextWidth = Math.Max(1, width - 24), MaxLineCount = 1, Trimming = TextTrimming.CharacterEllipsis };
                 dc.DrawText(text, new Point(12, y));
             }
             string name = RouteName.Text.Trim();

@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.3.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\artifacts\app"
@@ -31,7 +31,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.19041
-AppMutex=Local\BussolaDoLootGuiSingleInstance
+AppMutex=Local\ChestCounterGuiSingleInstance
 CloseApplications=yes
 CloseApplicationsFilter=BussolaDoLoot.exe,chestcounter-live.exe
 RestartApplications=yes

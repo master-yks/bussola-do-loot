@@ -33,15 +33,21 @@
                     </Grid.ColumnDefinitions>
 
                     <!-- Brand Title (Draggable Window Caption Region) -->
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0,0,0" IsHitTestVisible="False">
+                    <Grid VerticalAlignment="Center" Margin="14,0,8,0" IsHitTestVisible="False">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
                         <Image Source="Assets/token.png" Width="23" Height="20" Margin="0,0,9,0" RenderOptions.BitmapScalingMode="HighQuality"/>
-                        <TextBlock x:Name="TitleBarProduct" Text="Bússola do Loot" Foreground="{StaticResource Text}" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                        <Border Background="{StaticResource GoldSoft}" BorderBrush="{StaticResource GoldBorder}" BorderThickness="1"
-                                CornerRadius="4" Padding="6,1" Margin="9,0,0,0" VerticalAlignment="Center">
+                        <TextBlock x:Name="TitleBarProduct" Grid.Column="1" Text="Bússola do Loot" Foreground="{StaticResource Text}" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                        <Border Grid.Column="2" Background="{StaticResource GoldSoft}" BorderBrush="{StaticResource GoldBorder}" BorderThickness="1"
+                                CornerRadius="4" Padding="6,1" Margin="8,0,0,0" VerticalAlignment="Center">
                             <TextBlock Text="CAÇADORES DE TESOURO" Foreground="{StaticResource Gold}" FontSize="9.5" FontWeight="Bold"/>
                         </Border>
-                        <TextBlock x:Name="TitleBarAuthorText" Text="·  master-yks" Foreground="{StaticResource Muted}" FontSize="11" VerticalAlignment="Center" Margin="9,0,0,0"/>
-                    </StackPanel>
+                        <TextBlock x:Name="TitleBarAuthorText" Grid.Column="3" Text="·  master-yks" Foreground="{StaticResource Muted}" FontSize="11" VerticalAlignment="Center" Margin="8,0,0,0" TextTrimming="CharacterEllipsis"/>
+                    </Grid>
 
                     <!-- Quick In-Game HUD, Style & Lock Toggles in Title Bar -->
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
@@ -552,7 +558,7 @@
                             <Border Style="{StaticResource Panel}" Margin="5,0,0,5" Padding="15,10">
                                 <StackPanel>
                                     <TextBlock Text="Ponto de 50% (Cara ou Coroa)" Style="{StaticResource Label}" TextTrimming="CharacterEllipsis"/>
-                                    <TextBlock x:Name="ProbHalfwayText" Text="95.308" Style="{StaticResource Figure}" FontSize="32"/>
+                                    <TextBlock x:Name="ProbHalfwayText" Text="—" Style="{StaticResource Figure}" FontSize="32"/>
                                     <TextBlock x:Name="ProbHalfwaySubText" Text="" Style="{StaticResource Label}" FontSize="11" TextTrimming="CharacterEllipsis"/>
                                 </StackPanel>
                             </Border>
@@ -582,7 +588,7 @@
                                             <Ellipse Width="8" Height="8" Fill="{StaticResource Gold}" VerticalAlignment="Center" Margin="0,0,5,0"/>
                                             <TextBlock Text="Taxa Base" Style="{StaticResource Label}" FontSize="11" Margin="0,0,10,0"/>
                                             <Ellipse Width="8" Height="8" Fill="{StaticResource Gem}" VerticalAlignment="Center" Margin="0,0,5,0"/>
-                                            <TextBlock Text="Hora do Tesouro" Style="{StaticResource Label}" FontSize="11"/>
+                                            <TextBlock x:Name="CurveBoostLegendText" Text="Hora do Tesouro" Style="{StaticResource Label}" FontSize="11"/>
                                         </StackPanel>
                                         <TextBlock x:Name="CurveChartTitleText" Text="Curva Acumulada — Ficha da Loja Pirata" Style="{StaticResource SectionTitle}" TextTrimming="CharacterEllipsis"/>
                                     </DockPanel>
@@ -775,39 +781,53 @@
                                     </Grid>
                                 </Border>
 
-                                <ScrollViewer x:Name="MatchListScroll" Grid.Row="2" VerticalScrollBarVisibility="Auto" Margin="0,4,0,0">
-                                    <StackPanel>
-                                        <ItemsControl x:Name="MatchHistoryList" VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling">
-                                            <ItemsControl.ItemTemplate>
-                                                <DataTemplate>
-                                                    <Border Style="{StaticResource HoverRow}" BorderBrush="#10FFFFFF" BorderThickness="0,0,0,1" Padding="6,7" ToolTip="{Binding Tooltip}">
-                                                        <StackPanel>
-                                                        <Grid>
-                                                            <Grid.ColumnDefinitions>
-                                                                <ColumnDefinition Width="48"/>
-                                                                <ColumnDefinition Width="114"/>
-                                                                <ColumnDefinition Width="154"/>
-                                                                <ColumnDefinition Width="78"/>
-                                                                <ColumnDefinition Width="102"/>
-                                                                <ColumnDefinition Width="*"/>
-                                                            </Grid.ColumnDefinitions>
-                                                            <TextBlock Text="{Binding Number}" Foreground="{StaticResource Muted}" FontSize="11.5" VerticalAlignment="Center"/>
-                                                            <TextBlock Grid.Column="1" Text="{Binding When}" Foreground="{StaticResource Steel}" FontSize="12" VerticalAlignment="Center"/>
-                                                            <TextBlock Grid.Column="2" Text="{Binding Mode}" Foreground="{StaticResource Text}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,6,0"/>
-                                                            <TextBlock Grid.Column="3" Text="{Binding You}" FontFamily="{StaticResource Display}" Foreground="{StaticResource Gold}" FontSize="19" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                                                            <TextBlock Grid.Column="4" Text="{Binding Squad}" Foreground="{StaticResource Steel}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,6,0"/>
-                                                            <TextBlock Grid.Column="5" Text="{Binding Details}" Foreground="{Binding DetailsBrush}" FontSize="11.5" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                                                        </Grid>
-                                                        <TextBlock Text="{Binding KindSummary}" Style="{StaticResource Label}" Margin="48,2,0,0" TextWrapping="Wrap"/>
-                                                        </StackPanel>
-                                                    </Border>
-                                                </DataTemplate>
-                                            </ItemsControl.ItemTemplate>
-                                        </ItemsControl>
-                                        <TextBlock x:Name="HistoryEmptyFilterText" Text="Nenhuma partida corresponde à busca informada."
-                                                   Style="{StaticResource Label}" HorizontalAlignment="Center" Margin="0,24,0,12" Visibility="Collapsed"/>
-                                    </StackPanel>
-                                </ScrollViewer>
+                                <Grid Grid.Row="2" Margin="0,4,0,0">
+                                    <ItemsControl x:Name="MatchHistoryList"
+                                                  VirtualizingPanel.IsVirtualizing="True"
+                                                  VirtualizingPanel.VirtualizationMode="Recycling"
+                                                  ScrollViewer.CanContentScroll="True"
+                                                  ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate><VirtualizingStackPanel/></ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.Template>
+                                            <ControlTemplate TargetType="ItemsControl">
+                                                <ScrollViewer x:Name="MatchListScroll" Focusable="False" CanContentScroll="True"
+                                                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                                    <ItemsPresenter SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}"/>
+                                                </ScrollViewer>
+                                            </ControlTemplate>
+                                        </ItemsControl.Template>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border Style="{StaticResource HoverRow}" BorderBrush="#10FFFFFF" BorderThickness="0,0,0,1" Padding="6,7" ToolTip="{Binding Tooltip}">
+                                                    <StackPanel>
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="48"/>
+                                                            <ColumnDefinition Width="114"/>
+                                                            <ColumnDefinition Width="154"/>
+                                                            <ColumnDefinition Width="78"/>
+                                                            <ColumnDefinition Width="102"/>
+                                                            <ColumnDefinition Width="*"/>
+                                                        </Grid.ColumnDefinitions>
+                                                        <TextBlock Text="{Binding Number}" Foreground="{StaticResource Muted}" FontSize="11.5" VerticalAlignment="Center"/>
+                                                        <TextBlock Grid.Column="1" Text="{Binding When}" Foreground="{StaticResource Steel}" FontSize="12" VerticalAlignment="Center"/>
+                                                        <TextBlock Grid.Column="2" Text="{Binding Mode}" Foreground="{StaticResource Text}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,6,0"/>
+                                                        <TextBlock Grid.Column="3" Text="{Binding You}" FontFamily="{StaticResource Display}" Foreground="{StaticResource Gold}" FontSize="19" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                                        <TextBlock Grid.Column="4" Text="{Binding Squad}" Foreground="{StaticResource Steel}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,6,0"/>
+                                                        <TextBlock Grid.Column="5" Text="{Binding Details}" Foreground="{Binding DetailsBrush}" FontSize="11.5" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                                    </Grid>
+                                                    <TextBlock Text="{Binding KindSummary}" Style="{StaticResource Label}" Margin="48,2,0,0" TextWrapping="Wrap"/>
+                                                    </StackPanel>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                    <TextBlock x:Name="HistoryEmptyFilterText" Text="Nenhuma partida corresponde à busca informada."
+                                               Style="{StaticResource Label}" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,24,0,12" Visibility="Collapsed"/>
+                                </Grid>
                             </Grid>
                         </Border>
 
@@ -955,9 +975,9 @@
 
                                     <Border Background="#10FFFFFF" BorderBrush="{StaticResource Stroke}" BorderThickness="1" CornerRadius="7" Padding="9,6" Margin="0,9,0,0">
                                         <TextBlock Style="{StaticResource Label}" FontSize="10.8" TextWrapping="Wrap" LineHeight="15.5">
-                                            <Run Text="Atalhos na partida:" Foreground="{StaticResource Text}" FontWeight="SemiBold"/>
-                                            <Run Text=" Ctrl+Shift+O mostra/oculta · Ctrl+Shift+L trava cliques · "/>
-                                            <Run Text="Ctrl+Shift+M troca o estilo ao vivo!" Foreground="{StaticResource Gold}"/>
+                                            <Run x:Name="OverlayHotkeysTitleRun" Text="Atalhos na partida:" Foreground="{StaticResource Text}" FontWeight="SemiBold"/>
+                                            <Run x:Name="OverlayHotkeysBodyRun" Text=" Ctrl+Shift+O mostra/oculta · Ctrl+Shift+L trava cliques · "/>
+                                            <Run x:Name="OverlayHotkeysStyleRun" Text="Ctrl+Shift+M troca o estilo ao vivo!" Foreground="{StaticResource Gold}"/>
                                         </TextBlock>
                                     </Border>
                                 </StackPanel>
@@ -1077,24 +1097,24 @@
 
                                         <TextBlock Grid.Row="0" Text="Opacidade do Fundo" Style="{StaticResource Label}" FontSize="11.5" VerticalAlignment="Center"
                                                    ToolTip="0% deixa totalmente sem caixa de fundo; 30–40% cria um vidro leve estilo Fortnite"/>
-                                        <Slider x:Name="BgOpacitySlider" Grid.Row="0" Grid.Column="1" Minimum="0" Maximum="100" Value="34" ValueChanged="OverlaySlider_Changed" AutomationProperties.Name="Opacidade do fundo do HUD"/>
+                                        <Slider x:Name="BgOpacitySlider" Grid.Row="0" Grid.Column="1" Minimum="0" Maximum="100" Value="34" SmallChange="1" LargeChange="5" IsMoveToPointEnabled="True" ValueChanged="OverlaySlider_Changed" AutomationProperties.Name="Opacidade do fundo do HUD"/>
                                         <TextBlock x:Name="BgOpacityValueText" Grid.Row="0" Grid.Column="2" Text="34%" Foreground="{StaticResource Gold}" FontWeight="SemiBold" FontSize="11.5" HorizontalAlignment="Right" VerticalAlignment="Center"/>
 
                                         <TextBlock Grid.Row="1" Text="Contorno dos Números" Style="{StaticResource Label}" FontSize="11.5" VerticalAlignment="Center"
                                                    ToolTip="Borda escura nítida ao redor das letras para garantir leitura perfeita mesmo contra céu claro ou neve"/>
-                                        <Slider x:Name="TextStrokeSlider" Grid.Row="1" Grid.Column="1" Minimum="0" Maximum="32" Value="16.5" ValueChanged="OverlaySlider_Changed" AutomationProperties.Name="Espessura do contorno dos números"/>
+                                        <Slider x:Name="TextStrokeSlider" Grid.Row="1" Grid.Column="1" Minimum="0" Maximum="32" Value="16.5" SmallChange="1" LargeChange="5" IsMoveToPointEnabled="True" ValueChanged="OverlaySlider_Changed" AutomationProperties.Name="Espessura do contorno dos números"/>
                                         <TextBlock x:Name="TextStrokeValueText" Grid.Row="1" Grid.Column="2" Text="1,7 px" Foreground="{StaticResource Text}" FontWeight="SemiBold" FontSize="11.5" HorizontalAlignment="Right" VerticalAlignment="Center"/>
 
                                         <TextBlock Grid.Row="2" Text="Tamanho (Escala)" Style="{StaticResource Label}" FontSize="11.5" VerticalAlignment="Center"/>
-                                        <Slider x:Name="ScaleSlider" Grid.Row="2" Grid.Column="1" Minimum="65" Maximum="165" Value="100" ValueChanged="OverlaySlider_Changed" AutomationProperties.Name="Escala do HUD"/>
+                                        <Slider x:Name="ScaleSlider" Grid.Row="2" Grid.Column="1" Minimum="65" Maximum="165" Value="100" SmallChange="1" LargeChange="5" IsMoveToPointEnabled="True" ValueChanged="OverlaySlider_Changed" AutomationProperties.Name="Escala do HUD"/>
                                         <TextBlock x:Name="ScaleValueText" Grid.Row="2" Grid.Column="2" Text="100%" Foreground="{StaticResource Text}" FontWeight="SemiBold" FontSize="11.5" HorizontalAlignment="Right" VerticalAlignment="Center"/>
 
                                         <TextBlock Grid.Row="3" Text="Brilho da Moldura" Style="{StaticResource Label}" FontSize="11.5" VerticalAlignment="Center"/>
-                                        <Slider x:Name="BorderStrengthSlider" Grid.Row="3" Grid.Column="1" Minimum="0" Maximum="100" Value="36" ValueChanged="OverlaySlider_Changed" AutomationProperties.Name="Brilho da moldura do HUD"/>
+                                        <Slider x:Name="BorderStrengthSlider" Grid.Row="3" Grid.Column="1" Minimum="0" Maximum="100" Value="36" SmallChange="1" LargeChange="5" IsMoveToPointEnabled="True" ValueChanged="OverlaySlider_Changed" AutomationProperties.Name="Brilho da moldura do HUD"/>
                                         <TextBlock x:Name="BorderStrengthValueText" Grid.Row="3" Grid.Column="2" Text="36%" Foreground="{StaticResource Text}" FontWeight="SemiBold" FontSize="11.5" HorizontalAlignment="Right" VerticalAlignment="Center"/>
 
                                         <TextBlock Grid.Row="4" Text="Opacidade Geral" Style="{StaticResource Label}" FontSize="11.5" VerticalAlignment="Center"/>
-                                        <Slider x:Name="HudOpacitySlider" Grid.Row="4" Grid.Column="1" Minimum="25" Maximum="100" Value="98" ValueChanged="OverlaySlider_Changed" AutomationProperties.Name="Opacidade geral do HUD"/>
+                                        <Slider x:Name="HudOpacitySlider" Grid.Row="4" Grid.Column="1" Minimum="25" Maximum="100" Value="98" SmallChange="1" LargeChange="5" IsMoveToPointEnabled="True" ValueChanged="OverlaySlider_Changed" AutomationProperties.Name="Opacidade geral do HUD"/>
                                         <TextBlock x:Name="HudOpacityValueText" Grid.Row="4" Grid.Column="2" Text="98%" Foreground="{StaticResource Text}" FontWeight="SemiBold" FontSize="11.5" HorizontalAlignment="Right" VerticalAlignment="Center"/>
                                     </Grid>
                                 </StackPanel>
@@ -1197,23 +1217,27 @@
                 <!-- ==================== FOOTER ==================== -->
                 <Grid Grid.Row="2" Margin="2,8,2,0">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
 
-                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
                         <Ellipse Width="6" Height="6" Fill="{StaticResource Gold}" VerticalAlignment="Center" Margin="0,0,7,0"/>
-                        <TextBlock x:Name="FooterText" Text="master-yks" Foreground="{StaticResource Steel}" FontWeight="SemiBold" FontSize="11.5"/>
-                        <TextBlock x:Name="FooterSummaryText" Text="" Style="{StaticResource Label}" FontSize="11.5" Margin="10,0,12,0" TextTrimming="CharacterEllipsis"/>
-                    </StackPanel>
+                        <TextBlock x:Name="FooterText" Grid.Column="1" Text="master-yks" Foreground="{StaticResource Steel}" FontWeight="SemiBold" FontSize="11.5"/>
+                        <TextBlock x:Name="FooterSummaryText" Grid.Column="2" Text="" Style="{StaticResource Label}" FontSize="11.5" Margin="10,0,0,0" TextTrimming="CharacterEllipsis"/>
+                    </Grid>
 
-                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right">
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right">
                         <ProgressBar x:Name="ScanProgressBar" Width="120" Height="5" Margin="0,0,10,0"
                                      Minimum="0" Maximum="100" Value="0"
                                      Foreground="{StaticResource Gold}" Background="{StaticResource CardAlt}" BorderThickness="0"
                                      Visibility="Collapsed"/>
-                        <TextBlock x:Name="StatusText" Text="" Style="{StaticResource Label}" FontSize="11.5" TextTrimming="CharacterEllipsis" MaxWidth="460"/>
+                        <TextBlock x:Name="StatusText" Text="" Style="{StaticResource Label}" FontSize="11.5" TextTrimming="CharacterEllipsis" MaxWidth="420"/>
                     </StackPanel>
                 </Grid>
             </Grid>

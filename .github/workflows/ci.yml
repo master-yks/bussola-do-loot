@@ -21,6 +21,9 @@ jobs:
       - name: Compilar solução em Release
         run: dotnet build src/ChestCounter.slnx -c Release
 
+      - name: Compilar solução em Testes
+        run: dotnet build src/ChestCounter.slnx -c Testes
+
       - name: Validar contagem e histórico
         run: dotnet run --project tests/ChestCounter.Checks -c Release
 

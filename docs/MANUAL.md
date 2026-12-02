@@ -22,7 +22,7 @@ Em **Planejar rota**, escolha **Sugerir percurso de baús** e clique no pouso. E
 
 Para traçar à mão, clique para adicionar paradas, arraste para mover, use **Shift + clique** para inserir uma entre duas existentes e o botão direito para remover. **Desfazer** reverte a última edição ou sugestão inteira. O alcance de coleta conta cada registro de baú próximo do traçado uma vez, somente nas camadas ativas. A distância é horizontal e a disponibilidade varia por partida.
 
-Dê um nome ao trajeto e escolha **Salvar**. Salvar com o mesmo nome atualiza a rota em `%APPDATA%\ChestCounter\rotas`. **Enquadrar** mostra o trajeto inteiro. **Exportar vista em PNG** grava o enquadramento atual com distância e contagem de baús. Mapa, ícones e planejamento funcionam offline.
+Dê um nome ao trajeto e escolha **Salvar**. Salvar com o mesmo nome atualiza a rota em `%APPDATA%\ChestCounter\rotas\crossbones-43.10`. **Enquadrar** mostra o trajeto inteiro. **Exportar vista em PNG** grava o enquadramento atual com distância e contagem de baús. Mapa, ícones e planejamento funcionam offline.
 
 ## Baús da minitemporada Caçadores de Tesouro
 
@@ -85,7 +85,7 @@ Os cinco modelos de baú usam os PNGs originais de 512 × 512 px. Os cartões En
 
 - **Visão Geral Completa**: Painel duplo com **Total Acumulado na Temporada** + **Nesta Partida (Ao Vivo)**, evolução partida a partida com linha de média, ranking de parceiros de esquadrão, tesouros encontrados e cronômetro ao vivo da **Hora do Tesouro**.
 - **Gráficos Interativos de Probabilidade**:
-  - Curva teórica exata $P(X \ge 1) = 1 - (1 - 1/k)^N$ com comparativo da **Hora do Tesouro**, **chance compartilhada com esquadrão** (Ficha da Loja Pirata `1/137.500` e Engenhocas `1/127`), marcador luminoso **"VOCÊ"** e simulação interativa ao passar o mouse;
+  - Curva teórica exata $P(X \ge 1) = 1 - (1 - 1/k)^N$ com comparativo da **Hora do Tesouro** (incluindo a **Semana Dourada** com `×2` em Trajes Dourados e a **Última Hora do Tesouro** de 05/12/2026, 13:20–15:20 BRT, com `×10` Token Pirata `1/13.750`, `×20` Trajes `1/78.125` e `×10` Veículos `1/781`), **chance compartilhada com esquadrão** (Ficha da Loja Pirata `1/137.500` e Engenhocas `1/127`), marcador luminoso **"VOCÊ"** e simulação interativa ao passar o mouse;
   - Gráfico real da **Evolução da Sua Chance na Temporada** partida a partida;
   - Matriz completa das 7 categorias de recompensas com projeções para **+50 / +100 partidas** no seu ritmo real.
 - **Histórico Meticuloso & Exportação CSV**: Tabela auditável de todas as partidas contabilizadas (data/hora, modo, seus baús, esquadrão e tesouros) com exportação em 1 clique para `.csv`.

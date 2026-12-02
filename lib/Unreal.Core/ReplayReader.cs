@@ -108,6 +108,7 @@ public abstract class ReplayReader<T> where T : Replay, new()
     /// </summary>
     public virtual T ReadReplay(FArchive archive)
     {
+        CurrentTime = 0f;
         Replay = new T();
 
         ReadReplayInfo(archive);
@@ -1854,7 +1855,7 @@ public abstract class ReplayReader<T> where T : Replay, new()
             // https://github.com/EpicGames/UnrealEngine/blob/bf95c2cbc703123e08ab54e3ceccdd47e48d224a/Engine/Source/Runtime/Engine/Private/DataReplication.cpp#L896
             ReceiveProperties(reader, group, channelIndex, out var export, !enablePropertyChecksum, netDeltaUpdate: true);
 
-            _deltaUpdate.Deleted = true;
+            _deltaUpdate.Deleted = false;
             _deltaUpdate.ElementIndex = elementIndex;
             _deltaUpdate.Export = export;
             _deltaUpdate.ChannelIndex = channelIndex;
@@ -2045,6 +2046,12 @@ public abstract class ReplayReader<T> where T : Replay, new()
         }
 
         // const FNetFieldExport& NetFieldExport = NetFieldExportGroup->NetFieldExports[NetFieldExportHandle];
+        if (netFieldExportHandle >= group.NetFieldExportsLength)
+        {
+            payload = null;
+            outField = null;
+            return false;
+        }
         outField = group.NetFieldExports[(int)netFieldExportHandle];
 
         payload = archive.ReadIntPacked();
@@ -2330,6 +2337,10 @@ public abstract class ReplayReader<T> where T : Replay, new()
             bunch.ChName = chName;
 
             // UChannel* Channel = Channels[Bunch.ChIndex];
+            if (bunch.ChIndex >= Channels.Length)
+            {
+                return;
+            }
             var channel = Channels[bunch.ChIndex] != null;
 
             // If there's an existing channel and the bunch specified it's channel type, make sure they match.

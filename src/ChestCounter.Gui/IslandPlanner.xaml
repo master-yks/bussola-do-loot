@@ -12,12 +12,15 @@
                             <ToggleButton Focusable="False" IsChecked="{Binding IsDropDownOpen, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
                                 <ToggleButton.Template>
                                     <ControlTemplate TargetType="ToggleButton">
-                                        <Border CornerRadius="5" Background="{StaticResource Bg}" BorderBrush="{StaticResource StrokeLit}" BorderThickness="1" Padding="8,4">
+                                        <Border x:Name="cbBd" CornerRadius="5" Background="{StaticResource Bg}" BorderBrush="{StaticResource StrokeLit}" BorderThickness="1" Padding="8,4">
                                             <DockPanel>
                                                 <TextBlock Text="⌄" Foreground="{StaticResource Gold}" DockPanel.Dock="Right"/>
                                                 <TextBlock VerticalAlignment="Center" Text="{Binding SelectedItem.Name, RelativeSource={RelativeSource AncestorType=ComboBox}}" TextTrimming="CharacterEllipsis"/>
                                             </DockPanel>
                                         </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="cbBd" Property="BorderBrush" Value="{StaticResource Gold}"/></Trigger>
+                                        </ControlTemplate.Triggers>
                                     </ControlTemplate>
                                 </ToggleButton.Template>
                             </ToggleButton>
@@ -30,6 +33,7 @@
                         </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="SelectedIndex" Value="-1"><Setter TargetName="Prompt" Property="Visibility" Value="Visible"/></Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.48"/></Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -114,8 +118,10 @@
                         <StackPanel x:Name="LayerPane">
                             <TextBlock Text="Camadas do mapa" Style="{StaticResource SectionTitle}" FontSize="17"/>
                             <TextBlock x:Name="LayerSummary" Style="{StaticResource Label}" Margin="0,1,0,8"/>
-                            <TextBox x:Name="LayerQuery" Height="30" VerticalContentAlignment="Center" TextChanged="FilterChanged" ToolTip="Buscar por tipo de objeto" AutomationProperties.Name="Filtrar camadas" />
-                            <TextBlock x:Name="QueryHint" Text="Buscar camada…" Style="{StaticResource Label}" IsHitTestVisible="False" Height="30" Margin="8,-30,0,0" Padding="0,6,0,0"/>
+                            <Grid Height="30">
+                                <TextBox x:Name="LayerQuery" VerticalContentAlignment="Center" TextChanged="FilterChanged" ToolTip="Buscar por tipo de objeto" AutomationProperties.Name="Filtrar camadas" />
+                                <TextBlock x:Name="QueryHint" Text="Buscar camada…" Style="{StaticResource Label}" IsHitTestVisible="False" VerticalAlignment="Center" Margin="10,0,8,0"/>
+                            </Grid>
                             <WrapPanel Margin="0,6,0,0">
                                 <Button Content="Só baús" Tag="chests" Click="Preset" Style="{StaticResource Quiet}"/>
                                 <Button Content="Todas" Tag="all" Click="Preset" Style="{StaticResource Quiet}" Margin="4,0"/>

@@ -101,11 +101,12 @@ public sealed partial class ChestScanReader : ReplayReader
     private readonly Dictionary<uint, string> _actorNames = new();
 
     private readonly List<Prize> _prizes = new();
-    private readonly HashSet<uint> _prizeChannels = new();
+    private readonly Dictionary<uint, int> _prizeIndexByChannel = new();
 
     // Every treasure a player receives grants a "GA_TreasureHandler_*" ability on their player state.
     private readonly Dictionary<uint, string> _handlerGuids = new();
     private readonly List<Grant> _grants = new();
+    private readonly HashSet<(uint PlayerState, int ElementId)> _grantKeys = new();
     private readonly List<(string Name, float Time)> _gizmoSpawns = new();
 
     private static float Now => CurrentTime;
@@ -175,14 +176,14 @@ public sealed partial class ChestScanReader : ReplayReader
         if (!string.IsNullOrEmpty(actorPath)) _channelKey[channelIndex] = actorPath;
         else if (channel?.Actor?.Location is { } loc && IsChest(label) && !label.StartsWith("Prop_", StringComparison.OrdinalIgnoreCase))
             _channelKey[channelIndex] = FormattableString.Invariant($"{label}@{loc.X:F0},{loc.Y:F0},{loc.Z:F0}");
-        else _channelKey[channelIndex] = $"guid:{channel?.ActorId}";
+        else _channelKey[channelIndex] = channel?.ActorId is > 0 ? $"guid:{channel.ActorId}" : $"ch:{channelIndex}";
 
         _channelLabel[channelIndex] = label;
         _channelOpenAt[channelIndex] = Now;
         _channelSearched.Remove(channelIndex);
         _lastSearcher.Remove(channelIndex);
         _pendingOpener.Remove(channelIndex);
-        _prizeChannels.Remove(channelIndex);
+        _prizeIndexByChannel.Remove(channelIndex);
 
         var fullPath = !string.IsNullOrEmpty(archetype) ? archetype : actorPath;
         if (!string.IsNullOrEmpty(fullPath) && GizmoActor().IsMatch(fullPath))
@@ -204,7 +205,8 @@ public sealed partial class ChestScanReader : ReplayReader
 
     protected override void OnExportRead(uint channelIndex, INetFieldExportGroup? exportGroup)
     {
-        base.OnExportRead(channelIndex, exportGroup);
+        if (exportGroup is GameState or PlaylistInfo or FortPlayerState)
+            base.OnExportRead(channelIndex, exportGroup);
 
         switch (exportGroup)
         {
@@ -213,8 +215,27 @@ public sealed partial class ChestScanReader : ReplayReader
                 break;
 
             case TreasureHuntChest prize:
-                if (prize.bSuccess != false && ReadPrizeId(prize.PrizeTemplateId) is { } id && _prizeChannels.Add(channelIndex))
-                    _prizes.Add(new Prize(Now, id, prize.OpeningPawn ?? prize.Instigator));
+                if (prize.bSuccess == false)
+                {
+                    if (_prizeIndexByChannel.TryGetValue(channelIndex, out int existingIdx))
+                        _prizes[existingIdx] = _prizes[existingIdx] with { Id = "" };
+                    break;
+                }
+                if (ReadPrizeId(prize.PrizeTemplateId) is { } id)
+                {
+                    var pawn = prize.OpeningPawn ?? prize.Instigator;
+                    if (_prizeIndexByChannel.TryGetValue(channelIndex, out int existingIdx))
+                    {
+                        var cur = _prizes[existingIdx];
+                        if (!string.IsNullOrEmpty(cur.Id))
+                            _prizes[existingIdx] = cur with { Pawn = cur.Pawn ?? pawn };
+                    }
+                    else
+                    {
+                        _prizeIndexByChannel[channelIndex] = _prizes.Count;
+                        _prizes.Add(new Prize(Now, id, pawn));
+                    }
+                }
                 break;
 
             case PlayerPawn pawn:
@@ -397,7 +418,7 @@ public sealed partial class ChestScanReader : ReplayReader
 
                     if (!_handlerGuids.ContainsKey(guid)) continue;
                     var owner = Channels[channel]?.ActorId ?? 0;
-                    if (!_grants.Any(g => g.PlayerState == owner && g.ElementId == elementId))
+                    if (_grantKeys.Add((owner, elementId)))
                         _grants.Add(new Grant(Now, owner, elementId));
                 }
             }
@@ -485,6 +506,7 @@ public sealed partial class ChestScanReader : ReplayReader
         // Golden chests: the prize id and the opener are both in the replay.
         foreach (var prize in _prizes)
         {
+            if (string.IsNullOrEmpty(prize.Id)) continue;
             var finder = StateOf(prize.Pawn, prize.Time);
             bool mine = finder is { } player && IsMe(player);
             result.Prizes.Add(new PrizeFind
@@ -501,7 +523,7 @@ public sealed partial class ChestScanReader : ReplayReader
         // whose chest it came out of.
         foreach (var grant in _grants.Where(g => IsMe(g.PlayerState)).OrderBy(g => g.Time))
         {
-            if (_prizes.Any(p => Math.Abs(p.Time - grant.Time) <= 5)) continue;
+            if (_prizes.Any(p => !string.IsNullOrEmpty(p.Id) && Math.Abs(p.Time - grant.Time) <= 5)) continue;
 
             // A buried chest pays out when the dig completes, a few seconds before it reports "searched".
             var chest = _searches
@@ -541,7 +563,15 @@ public sealed partial class ChestScanReader : ReplayReader
     private static string? ReadPrizeId(DebuggingObject? raw)
     {
         if (raw == null || raw.TotalBits == 0) return null;
-        var ascii = new string(raw.Bytes.Select(b => b is >= 32 and < 127 ? (char)b : ' ').ToArray());
+        var bytes = raw.Bytes;
+        int n = bytes.Length;
+        var buf = n <= 512 ? stackalloc char[n] : new char[n];
+        for (int i = 0; i < n; i++)
+        {
+            byte b = bytes[i];
+            buf[i] = b is >= 32 and < 127 ? (char)b : ' ';
+        }
+        var ascii = new string(buf);
         var match = PrizeIdPattern().Match(ascii);
         return match.Success ? match.Value : null;
     }

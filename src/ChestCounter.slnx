@@ -1,4 +1,9 @@
 <Solution>
+  <Configurations>
+    <BuildType Name="Debug" />
+    <BuildType Name="Release" />
+    <BuildType Name="Testes" />
+  </Configurations>
   <Project Path="ChestCounter.Core/ChestCounter.Core.csproj" />
   <Project Path="ChestCounter.Gui/ChestCounter.Gui.csproj" />
   <Project Path="ChestCounter.Live/ChestCounter.Live.csproj" />

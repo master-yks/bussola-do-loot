@@ -15,37 +15,59 @@ public sealed class OutlinedTextBlock : FrameworkElement
     private static readonly Brush DefaultStrokeBrush = CreateFrozenBrush(Color.FromArgb(0xEC, 0x05, 0x07, 0x0D));
     private static readonly FontFamily DefaultHudFont = new("Bahnschrift Condensed, Bahnschrift, Segoe UI");
 
+    private FormattedText? _cachedText;
+    private Geometry? _cachedGeometry;
+    private Pen? _cachedPen;
+    private double _cachedPpd;
+    private double _cachedCapW;
+    private double _cachedStrokeThickness;
+    private Brush? _cachedStrokeBrush;
+
     public static readonly DependencyProperty TextProperty = DependencyProperty.Register(
         nameof(Text), typeof(string), typeof(OutlinedTextBlock),
-        new FrameworkPropertyMetadata(string.Empty, FrameworkPropertyMetadataOptions.AffectsMeasure | FrameworkPropertyMetadataOptions.AffectsRender));
+        new FrameworkPropertyMetadata(string.Empty, FrameworkPropertyMetadataOptions.AffectsMeasure | FrameworkPropertyMetadataOptions.AffectsRender, InvalidateCache));
 
     public static readonly DependencyProperty FillProperty = DependencyProperty.Register(
         nameof(Fill), typeof(Brush), typeof(OutlinedTextBlock),
-        new FrameworkPropertyMetadata(DefaultFillBrush, FrameworkPropertyMetadataOptions.AffectsRender));
+        new FrameworkPropertyMetadata(DefaultFillBrush, FrameworkPropertyMetadataOptions.AffectsRender, InvalidateCache));
 
     public static readonly DependencyProperty StrokeProperty = DependencyProperty.Register(
         nameof(Stroke), typeof(Brush), typeof(OutlinedTextBlock),
-        new FrameworkPropertyMetadata(DefaultStrokeBrush, FrameworkPropertyMetadataOptions.AffectsRender));
+        new FrameworkPropertyMetadata(DefaultStrokeBrush, FrameworkPropertyMetadataOptions.AffectsRender, InvalidatePenCache));
 
     public static readonly DependencyProperty StrokeThicknessProperty = DependencyProperty.Register(
         nameof(StrokeThickness), typeof(double), typeof(OutlinedTextBlock),
-        new FrameworkPropertyMetadata(1.6, FrameworkPropertyMetadataOptions.AffectsMeasure | FrameworkPropertyMetadataOptions.AffectsRender));
+        new FrameworkPropertyMetadata(1.6, FrameworkPropertyMetadataOptions.AffectsMeasure | FrameworkPropertyMetadataOptions.AffectsRender, InvalidatePenCache));
 
     public static readonly DependencyProperty FontFamilyProperty = DependencyProperty.Register(
         nameof(FontFamily), typeof(FontFamily), typeof(OutlinedTextBlock),
-        new FrameworkPropertyMetadata(DefaultHudFont, FrameworkPropertyMetadataOptions.AffectsMeasure | FrameworkPropertyMetadataOptions.AffectsRender));
+        new FrameworkPropertyMetadata(DefaultHudFont, FrameworkPropertyMetadataOptions.AffectsMeasure | FrameworkPropertyMetadataOptions.AffectsRender, InvalidateCache));
 
     public static readonly DependencyProperty FontSizeProperty = DependencyProperty.Register(
         nameof(FontSize), typeof(double), typeof(OutlinedTextBlock),
-        new FrameworkPropertyMetadata(14.0, FrameworkPropertyMetadataOptions.AffectsMeasure | FrameworkPropertyMetadataOptions.AffectsRender));
+        new FrameworkPropertyMetadata(14.0, FrameworkPropertyMetadataOptions.AffectsMeasure | FrameworkPropertyMetadataOptions.AffectsRender, InvalidateCache));
 
     public static readonly DependencyProperty FontWeightProperty = DependencyProperty.Register(
         nameof(FontWeight), typeof(FontWeight), typeof(OutlinedTextBlock),
-        new FrameworkPropertyMetadata(FontWeights.SemiBold, FrameworkPropertyMetadataOptions.AffectsMeasure | FrameworkPropertyMetadataOptions.AffectsRender));
+        new FrameworkPropertyMetadata(FontWeights.SemiBold, FrameworkPropertyMetadataOptions.AffectsMeasure | FrameworkPropertyMetadataOptions.AffectsRender, InvalidateCache));
 
     public static readonly DependencyProperty FontStyleProperty = DependencyProperty.Register(
         nameof(FontStyle), typeof(FontStyle), typeof(OutlinedTextBlock),
-        new FrameworkPropertyMetadata(FontStyles.Normal, FrameworkPropertyMetadataOptions.AffectsMeasure | FrameworkPropertyMetadataOptions.AffectsRender));
+        new FrameworkPropertyMetadata(FontStyles.Normal, FrameworkPropertyMetadataOptions.AffectsMeasure | FrameworkPropertyMetadataOptions.AffectsRender, InvalidateCache));
+
+    private static void InvalidateCache(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        var tb = (OutlinedTextBlock)d;
+        tb._cachedText = null;
+        tb._cachedGeometry = null;
+    }
+
+    private static void InvalidatePenCache(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        var tb = (OutlinedTextBlock)d;
+        tb._cachedPen = null;
+        tb._cachedGeometry = null;
+    }
 
     public string Text
     {
@@ -102,6 +124,15 @@ public sealed class OutlinedTextBlock : FrameworkElement
         UseLayoutRounding = true;
     }
 
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        _cachedText = null;
+        _cachedGeometry = null;
+        InvalidateMeasure();
+        InvalidateVisual();
+    }
+
     private static SolidColorBrush CreateFrozenBrush(Color c)
     {
         var b = new SolidColorBrush(c);
@@ -109,17 +140,24 @@ public sealed class OutlinedTextBlock : FrameworkElement
         return b;
     }
 
-    private FormattedText BuildFormattedText(double maxWidth)
+    private double CurrentPixelsPerDip()
     {
-        string text = Text ?? string.Empty;
-        double ppd = 1.25;
         try
         {
             var dpi = VisualTreeHelper.GetDpi(this);
-            if (dpi.PixelsPerDip > 0) ppd = dpi.PixelsPerDip;
+            if (dpi.PixelsPerDip > 0) return dpi.PixelsPerDip;
         }
         catch { }
+        return 1.25;
+    }
 
+    private FormattedText GetFormattedText(double maxWidth)
+    {
+        double ppd = CurrentPixelsPerDip();
+        if (_cachedText != null && _cachedPpd == ppd && _cachedCapW.Equals(maxWidth))
+            return _cachedText;
+
+        string text = Text ?? string.Empty;
         bool hasExplicitCap = double.IsFinite(maxWidth) && maxWidth > 4;
         var ft = new FormattedText(
             text,
@@ -137,6 +175,10 @@ public sealed class OutlinedTextBlock : FrameworkElement
         if (hasExplicitCap)
             ft.MaxTextWidth = maxWidth;
 
+        _cachedText = ft;
+        _cachedGeometry = null;
+        _cachedPpd = ppd;
+        _cachedCapW = maxWidth;
         return ft;
     }
 
@@ -153,7 +195,7 @@ public sealed class OutlinedTextBlock : FrameworkElement
             ? Math.Max(4, MaxWidth - padX * 2)
             : double.PositiveInfinity;
 
-        var ft = BuildFormattedText(capW);
+        var ft = GetFormattedText(capW);
         return new Size(
             Math.Ceiling(ft.WidthIncludingTrailingWhitespace + padX * 2 + 1.0),
             Math.Ceiling(ft.Height + padY));
@@ -171,20 +213,26 @@ public sealed class OutlinedTextBlock : FrameworkElement
         double capW = double.IsFinite(MaxWidth)
             ? Math.Max(4, MaxWidth - padX * 2)
             : double.PositiveInfinity;
-        var ft = BuildFormattedText(capW);
+        var ft = GetFormattedText(capW);
         var origin = new Point(padX, padY * 0.5);
 
-        if (st > 0.05 && Stroke != null)
+        if (st > 0.05 && Stroke is { } strokeBrush)
         {
-            var geo = ft.BuildGeometry(origin);
-            var pen = new Pen(Stroke, st * 2.0)
+            _cachedGeometry ??= ft.BuildGeometry(origin);
+            if (_cachedPen == null || !_cachedStrokeThickness.Equals(st) || !ReferenceEquals(_cachedStrokeBrush, strokeBrush))
             {
-                LineJoin = PenLineJoin.Round,
-                StartLineCap = PenLineCap.Round,
-                EndLineCap = PenLineCap.Round,
-            };
-            pen.Freeze();
-            dc.DrawGeometry(null, pen, geo);
+                _cachedStrokeThickness = st;
+                _cachedStrokeBrush = strokeBrush;
+                var pen = new Pen(strokeBrush, st * 2.0)
+                {
+                    LineJoin = PenLineJoin.Round,
+                    StartLineCap = PenLineCap.Round,
+                    EndLineCap = PenLineCap.Round,
+                };
+                pen.Freeze();
+                _cachedPen = pen;
+            }
+            dc.DrawGeometry(null, _cachedPen, _cachedGeometry);
         }
 
         dc.DrawText(ft, origin);

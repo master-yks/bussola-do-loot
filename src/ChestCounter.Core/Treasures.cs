@@ -31,12 +31,12 @@ public static class Treasures
         ["DelilahPrize:dpid_item26"] = "Sea Shanty (Música Jam)",
         ["DelilahPrize:dpid_item27"] = "Oscar's Wraps (Tela de Carregamento)",
         ["DelilahPrize:dpid_item28"] = "Gold Lamborghini Urus SE Decal",
-        // Week 5 — The Final Hunt
+        // Week 5 — The Final Hunt (Golden Week)
         ["DelilahPrize:dpid_item29"] = "Solid Gold Captain X (Traje)",
-        ["DelilahPrize:dpid_item30"] = "Golden Captain X Acessório",
-        ["DelilahPrize:dpid_item31"] = "Música Jam (Semana Final)",
-        ["DelilahPrize:dpid_item32"] = "Tela de Carregamento (Semana Final)",
-        ["DelilahPrize:dpid_item33"] = "Gold G-Wagon v2 Decal",
+        ["DelilahPrize:dpid_item30"] = "Solid Gold Roasted Meat (Acessório de Costas)",
+        ["DelilahPrize:dpid_item31"] = "I Follow Rivers (The Magician Remix) (Música Jam)",
+        ["DelilahPrize:dpid_item32"] = "Jones and the Straw Hats (Tela de Carregamento)",
+        ["DelilahPrize:dpid_item33"] = "Golden Llama Crew - Sleek (Mercedes-AMG G 63 Decal)",
     };
 
     private static readonly Dictionary<string, string> GizmoFriendlyNames = new(StringComparer.OrdinalIgnoreCase)

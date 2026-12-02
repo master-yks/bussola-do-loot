@@ -20,9 +20,19 @@ namespace FortniteReplayReader;
 public class ReplayReader : Unreal.Core.ReplayReader<FortniteReplay>
 {
     private FortniteReplayBuilder Builder;
+    private Aes _aes;
+    private byte[] _aesKey;
 
     public ReplayReader(ILogger logger = null, ParseMode parseMode = ParseMode.Minimal) : base(logger, parseMode)
     {
+    }
+
+    protected override void Cleanup()
+    {
+        _aes?.Dispose();
+        _aes = null;
+        _aesKey = null;
+        base.Cleanup();
     }
 
     public FortniteReplay ReadReplay(string fileName)
@@ -344,9 +354,13 @@ public class ReplayReader : Unreal.Core.ReplayReader<FortniteReplay>
         var key = Replay.Info.EncryptionKey;
         var encryptedBytes = archive.ReadMemory(size);
 
-        using var aes = Aes.Create();
-        aes.Key = key.ToArray();
-        var decryptedArray = aes.DecryptEcb(encryptedBytes.Span, PaddingMode.PKCS7);
+        if (_aes == null || _aesKey == null || !key.Span.SequenceEqual(_aesKey))
+        {
+            _aes ??= Aes.Create();
+            _aesKey = key.ToArray();
+            _aes.Key = _aesKey;
+        }
+        var decryptedArray = _aes.DecryptEcb(encryptedBytes.Span, PaddingMode.PKCS7);
 
         return new Unreal.Core.BinaryReader(decryptedArray.AsMemory())
         {

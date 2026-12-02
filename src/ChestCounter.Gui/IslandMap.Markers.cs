@@ -18,6 +18,9 @@ public sealed partial class IslandMap
     private static readonly Brush Shadow = Ink("#5207141B");
     private static readonly Brush MapTint = Ink("#15091824");
     private static readonly Brush Ivory = Ink("#FFE5A2");
+    private List<(MapPlace Place, MapSpot[] Spots)>? _cachedRegionalGroups;
+
+    internal void InvalidateLayerCache() => _cachedRegionalGroups = null;
 
     private void IndexMarkers()
     {
@@ -34,9 +37,13 @@ public sealed partial class IslandMap
         if (regional)
         {
             // Use the entire layer so the number associated with a region does not change while panning.
-            var areas = _regions.Where(s => VisibleLayers.Contains(s.Key.Layer.Id)).GroupBy(s => s.Value);
-            foreach (var group in areas)
-                DrawMarker(dc, new Point(group.Key.X, group.Key.Y), group.Select(s => s.Key).ToArray(), group.Key.Name, viewport);
+            _cachedRegionalGroups ??= _regions
+                .Where(s => VisibleLayers.Contains(s.Key.Layer.Id))
+                .GroupBy(s => s.Value)
+                .Select(g => (g.Key, g.Select(s => s.Key).ToArray()))
+                .ToList();
+            foreach (var (place, spots) in _cachedRegionalGroups)
+                DrawMarker(dc, new Point(place.X, place.Y), spots, place.Name, viewport);
         }
         else
         {

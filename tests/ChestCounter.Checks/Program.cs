@@ -234,9 +234,109 @@ using (var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopb
     probe.Start();
     freePort = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
 }
+// Golden Week, Última Hora do Tesouro, Semana 5 e heurística OCR
+{
+    Check(TreasureCatalog.TokenOneIn == 137_500 && TreasureCatalog.OutfitOneIn == 1_562_500 && TreasureCatalog.CarOneIn == 7_813,
+        "constantes base do catálogo de tesouros");
+
+    var preGolden = new DateTime(2026, 11, 28, 13, 59, 0, DateTimeKind.Utc);
+    var goldenMid = new DateTime(2026, 12, 2, 15, 0, 0, DateTimeKind.Utc);
+    var finaleLive = new DateTime(2026, 12, 5, 17, 0, 0, DateTimeKind.Utc);
+    var postSeason = new DateTime(2026, 12, 5, 18, 30, 0, DateTimeKind.Utc);
+
+    Check(!TreasureCatalog.IsGoldenWeek(preGolden) && TreasureCatalog.IsGoldenWeek(goldenMid) && !TreasureCatalog.IsGoldenWeek(postSeason),
+        "janela da Golden Week");
+
+    var nextTh = TreasureCatalog.CurrentOrNext(goldenMid);
+    Check(nextTh != null
+        && nextTh.StartUtc == TreasureCatalog.FinalTreasureHourStartUtc
+        && nextTh.EndUtc == TreasureCatalog.FinalTreasureHourEndUtc
+        && nextTh.StartUtc == new DateTime(2026, 12, 5, 16, 20, 0, DateTimeKind.Utc)
+        && nextTh.EndUtc == new DateTime(2026, 12, 5, 18, 20, 0, DateTimeKind.Utc),
+        "próxima janela após 30/11 aponta para a Última Hora do Tesouro");
+
+    Check(TreasureCatalog.CurrentOrNext(postSeason) == null,
+        "nenhuma Hora do Tesouro após encerramento em 05/12 18:20 UTC");
+
+    var finaleTh = TreasureCatalog.CurrentOrNext(finaleLive);
+    Check(finaleTh != null && TreasureCatalog.IsLive(finaleTh, finaleLive) && finaleTh.IsGrandFinale,
+        "Última Hora do Tesouro ativa entre 16:20 e 18:20 UTC");
+
+    var finaleBoosts = TreasureCatalog.ReferenceBoostsAt(finaleLive);
+    Check(TreasureCatalog.ActiveBaseBoost(TreasureCatalog.Outfit, goldenMid) == 2.0
+        && TreasureCatalog.ActiveBaseBoost(TreasureCatalog.Outfit, preGolden) == 1.0
+        && finaleBoosts[TreasureCatalog.Token] == 10.0
+        && finaleBoosts[TreasureCatalog.Outfit] == 20.0
+        && finaleBoosts[TreasureCatalog.Car] == 10.0,
+        "multiplicadores da Golden Week e da Última Hora do Tesouro");
+
+    double cHalf = TreasureCatalog.ChanceOfAtLeastOne(13_750.0, 13_750);
+    Check(cHalf is > 0.63 and < 0.64
+        && TreasureCatalog.ChanceOfAtLeastOne(0, 100) == 0
+        && TreasureCatalog.ChestsForTargetProbability(13_750.0, 0.5) > 9_500
+        && TreasureCatalog.ExpectedPulls(13_750.0, 13_750) > 0.99
+        && TreasureCatalog.FormatChance(0.5, false).Contains("50")
+        && TreasureCatalog.FormatChance(1.0 / 15_625.0, true).Contains("006"),
+        "cálculos probabilísticos e formatação de chance");
+
+    Check(Treasures.Name("DelilahPrize:dpid_item29").Contains("Captain X")
+        && Treasures.Name("DelilahPrize:dpid_item30").Contains("Roasted Meat")
+        && Treasures.Name("DelilahPrize:dpid_item31").Contains("Follow Rivers")
+        && Treasures.Name("DelilahPrize:dpid_item32").Contains("Straw Hats")
+        && Treasures.Name("DelilahPrize:dpid_item33").Contains("Golden Llama Crew"),
+        "nomes oficiais dos itens da Semana 5");
+
+    Check(ChestCounter.Ocr.ChestPopup.HasExperience("100 XP")
+        && ChestCounter.Ocr.ChestPopup.HasExperience("250 EXP")
+        && !ChestCounter.Ocr.ChestPopup.HasMultiplierHint(["100 XP"])
+        && !ChestCounter.Ocr.ChestPopup.HasMultiplierHint(["250 EXP"])
+        && ChestCounter.Ocr.ChestPopup.HasMultiplierHint(["x2"])
+        && ChestCounter.Ocr.ChestPopup.HasMultiplierHint(["×10"])
+        && ChestCounter.Ocr.ChestPopup.Count(["BAÚ", "+ 125 XP"]) == 1
+        && ChestCounter.Ocr.ChestPopup.Count(["BAÚ RARO x2", "+ 250 XP"]) == 2,
+        "heurística OCR ignora XP/EXP como multiplicador e detecta multiplicadores reais");
+
+    string tmpDir = Path.Combine(Path.GetTempPath(), "ChestChecks_" + Guid.NewGuid().ToString("N")[..8]);
+    Directory.CreateDirectory(tmpDir);
+    try
+    {
+        string statsPath = Path.Combine(tmpDir, "stats.json");
+        var initial = new LifetimeStats();
+        initial.Records.Add(new MatchRecord { MatchId = "test-1", You = 42, Time = goldenMid, Playlist = "Solo" });
+        StatsStore.Save(statsPath, initial);
+        initial.Records.Add(new MatchRecord { MatchId = "test-2", You = 57, Time = finaleLive, Playlist = "Solo" });
+        StatsStore.Save(statsPath, initial); // cria .bak com 42
+
+        File.WriteAllText(statsPath, "{corrupt json");
+        var recovered = StatsStore.Load(statsPath, throwOnReadError: false);
+        Check(recovered.YourChests == 42, "StatsStore recupera .bak quando stats.json corrompido");
+
+        File.WriteAllText(statsPath, "{still corrupt");
+        if (File.Exists(statsPath + ".bak"))
+            File.WriteAllText(statsPath + ".bak", "{bak corrupt");
+        var preservedFresh = StatsStore.Load(statsPath, throwOnReadError: false);
+        Check(preservedFresh.YourChests == 0 && Directory.GetFiles(tmpDir, "stats.json.corrupt-*").Length >= 1,
+            "StatsStore preserva cópia .corrupt-* antes de reiniciar arquivo ilegível");
+
+        StatsStore.Save(statsPath, initial);
+        if (File.Exists(statsPath + ".bak")) File.Delete(statsPath + ".bak");
+        bool threwOnLock = false;
+        using (var _lock = new FileStream(statsPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            try { StatsStore.Load(statsPath, throwOnReadError: true); }
+            catch (IOException) { threwOnLock = true; }
+        }
+        Check(threwOnLock, "StatsStore com throwOnReadError propaga IOException quando stats.json está travado");
+    }
+    finally
+    {
+        try { Directory.Delete(tmpDir, true); } catch { }
+    }
+}
+
 using (var overlay = new OverlayServer(freePort)
 {
-    ConfigProvider = () => "{\"layout\":\"tactical\"}",
+    ConfigProvider = () => "{\"layout\":\"tactical\",\"dimWhenIdle\":true,\"hideWhenIdle\":false}",
     StatsBuilder = live => $"{{\"live\":{(live?.ToString() ?? "null")}}}",
 })
 {
@@ -248,8 +348,32 @@ using (var overlay = new OverlayServer(freePort)
     var png = http.GetByteArrayAsync($"{baseUrl}/chest.png").GetAwaiter().GetResult();
     var post = http.PostAsync($"{baseUrl}/live?n=9", null).GetAwaiter().GetResult();
     var st = http.GetStringAsync($"{baseUrl}/stats.json").GetAwaiter().GetResult();
+    var clear = http.PostAsync($"{baseUrl}/live?n=", null).GetAwaiter().GetResult();
+    var stCleared = http.GetStringAsync($"{baseUrl}/stats.json").GetAwaiter().GetResult();
+    var badN = http.PostAsync($"{baseUrl}/live?n=abc", null).GetAwaiter().GetResult();
+    var badPct = http.PostAsync($"{baseUrl}/live?n=%ZZ", null).GetAwaiter().GetResult();
+    using var crossOriginReq = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Post, $"{baseUrl}/live?n=5");
+    crossOriginReq.Headers.TryAddWithoutValidation("Origin", "https://evil.example");
+    var blockedOrigin = http.SendAsync(crossOriginReq).GetAwaiter().GetResult();
     var notFound = http.GetAsync($"{baseUrl}/missing").GetAwaiter().GetResult();
-    Check(html.Contains("Bússola do Loot") && cfg == "{\"layout\":\"tactical\"}" && png.Length > 100
-        && post.IsSuccessStatusCode && st == "{\"live\":9}" && (int)notFound.StatusCode == 404,
-        "local overlay HTTP server endpoints");
+
+    // Testa rejeição de Host não local via socket cru
+    int badHostStatus = 0;
+    using (var tcp = new System.Net.Sockets.TcpClient("127.0.0.1", freePort))
+    using (var ns = tcp.GetStream())
+    {
+        byte[] req = System.Text.Encoding.ASCII.GetBytes("GET /config.json HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n");
+        ns.Write(req, 0, req.Length);
+        using var sr = new System.IO.StreamReader(ns);
+        string? statusLine = sr.ReadLine();
+        if (statusLine != null && statusLine.Contains(" 400 ")) badHostStatus = 400;
+    }
+
+    Check(html.Contains("Bússola do Loot") && cfg.Contains("\"dimWhenIdle\":true") && png.Length > 100
+        && post.IsSuccessStatusCode && st == "{\"live\":9}"
+        && clear.IsSuccessStatusCode && stCleared == "{\"live\":null}"
+        && (int)badN.StatusCode == 400 && (int)badPct.StatusCode == 400
+        && (int)blockedOrigin.StatusCode == 405 && badHostStatus == 400
+        && (int)notFound.StatusCode == 404,
+        "endpoints e proteções do servidor HTTP local do overlay");
 }

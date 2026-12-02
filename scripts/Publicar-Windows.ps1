@@ -46,7 +46,7 @@ if (-not $iscc) {
 
 $csproj = [xml](Get-Content -LiteralPath (Join-Path $root 'src\ChestCounter.Gui\ChestCounter.Gui.csproj') -Encoding UTF8)
 $version = ($csproj.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1).Trim()
-if ([string]::IsNullOrWhiteSpace($version)) { $version = '1.2.0' }
+if ([string]::IsNullOrWhiteSpace($version)) { $version = '1.3.0' }
 
 $artifacts = Join-Path $root 'artifacts'
 $releaseDir = if ($OutputDir) { $OutputDir } else { Join-Path $artifacts 'release' }
@@ -81,6 +81,7 @@ try {
             -r win-x64 `
             --self-contained true `
             -o $appStageDir `
+            -p:Version=$version `
             -p:PublishSingleFile=false `
             -p:SatelliteResourceLanguages=pt-BR `
             -p:DebugType=None `

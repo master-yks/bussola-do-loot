@@ -6,6 +6,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using ChestCounter;
+using Forms = System.Windows.Forms;
 
 namespace ChestCounter.Gui;
 
@@ -30,10 +31,29 @@ public partial class InGameOverlay : Window
 
     public void SnapTopLeft() => SnapToAnchor("top_left");
 
+    private Rect GetTargetMonitorWorkArea()
+    {
+        try
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero)
+            {
+                var screen = Forms.Screen.FromHandle(hwnd);
+                var wa = screen.WorkingArea;
+                var dpi = VisualTreeHelper.GetDpi(this);
+                double sx = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
+                double sy = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+                return new Rect(wa.Left / sx, wa.Top / sy, wa.Width / sx, wa.Height / sy);
+            }
+        }
+        catch { }
+        return SystemParameters.WorkArea;
+    }
+
     public void SnapToAnchor(string anchor)
     {
         UpdateLayout();
-        var area = SystemParameters.WorkArea;
+        var area = GetTargetMonitorWorkArea();
         double w = ActualWidth > 24 ? ActualWidth : 200;
         double h = ActualHeight > 20 ? ActualHeight : 54;
 
@@ -115,6 +135,18 @@ public partial class InGameOverlay : Window
 
     public void SetStats(OverlayStatsSnapshot snapshot) =>
         HudView.SetStats(snapshot);
+
+    public void UpdateState(OverlaySettings settings, OverlayStatsSnapshot snapshot, int? live, string? activeAnchor = null, bool allowPulse = false)
+    {
+        HudView.UpdateState(settings, snapshot, live, allowPulse);
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            if (!string.IsNullOrEmpty(activeAnchor) && activeAnchor != "free")
+                SnapToAnchor(activeAnchor);
+            else
+                EnsureOnScreen();
+        });
+    }
 
     private void DragSurface_MouseEnter(object sender, MouseEventArgs e)
     {

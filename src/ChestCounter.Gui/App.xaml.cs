@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Threading;
@@ -12,6 +13,9 @@ public partial class App : Application
     private Mutex? _instanceMutex;
     private EventWaitHandle? _showWindowEvent;
     private CancellationTokenSource? _wakeupCts;
+    private bool _ownsMutex;
+    private long _lastDispatcherExceptionTick;
+    private int _rapidExceptionCount;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -19,11 +23,16 @@ public partial class App : Application
         CultureInfo.DefaultThreadCurrentCulture = culture;
         CultureInfo.DefaultThreadCurrentUICulture = culture;
 
-        // Global resilience hooks so transient OS/GDI/WinRT exceptions never terminate the app silently.
+        // Global resilience hooks so transient OS/GDI/WinRT exceptions never terminate the app silently,
+        // while still preventing infinite dispatcher exception loops.
         DispatcherUnhandledException += (_, args) =>
         {
             LogCrash("DispatcherUnhandledException", args.Exception);
-            args.Handled = true;
+            long now = Environment.TickCount64;
+            if (now - _lastDispatcherExceptionTick < 5000) _rapidExceptionCount++;
+            else _rapidExceptionCount = 1;
+            _lastDispatcherExceptionTick = now;
+            args.Handled = _rapidExceptionCount <= 10;
         };
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
         {
@@ -43,11 +52,16 @@ public partial class App : Application
         {
             // Single-instance check: if already running (e.g. minimized to tray), wake the existing window!
             _instanceMutex = new Mutex(true, $@"Local\{AppChannel.Name}GuiSingleInstance", out bool createdNew);
+            _ownsMutex = createdNew;
             _showWindowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, $@"Local\{AppChannel.Name}GuiWakeup");
 
             if (!createdNew)
             {
                 try { _showWindowEvent.Set(); } catch { }
+                try { _showWindowEvent.Dispose(); } catch { }
+                try { _instanceMutex.Dispose(); } catch { }
+                _showWindowEvent = null;
+                _instanceMutex = null;
                 Shutdown(0);
                 return;
             }
@@ -84,13 +98,12 @@ public partial class App : Application
         var waitHandle = _showWindowEvent!;
         Task.Run(() =>
         {
+            WaitHandle[] handles = [waitHandle, token.WaitHandle];
             while (!token.IsCancellationRequested)
             {
-                if (waitHandle.WaitOne(1000))
-                {
-                    if (token.IsCancellationRequested) break;
-                    Dispatcher.BeginInvoke(() => main.BringToFront());
-                }
+                int idx = WaitHandle.WaitAny(handles);
+                if (idx != 0 || token.IsCancellationRequested) break;
+                Dispatcher.BeginInvoke(() => main.BringToFront());
             }
         }, token);
     }
@@ -98,8 +111,14 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         try { _wakeupCts?.Cancel(); } catch { }
+        try { _wakeupCts?.Dispose(); } catch { }
         try { _showWindowEvent?.Dispose(); } catch { }
-        try { _instanceMutex?.ReleaseMutex(); _instanceMutex?.Dispose(); } catch { }
+        try
+        {
+            if (_ownsMutex) _instanceMutex?.ReleaseMutex();
+            _instanceMutex?.Dispose();
+        }
+        catch { }
         base.OnExit(e);
     }
 

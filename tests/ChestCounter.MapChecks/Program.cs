@@ -56,6 +56,21 @@ internal static class Program
             planner.Saved.SelectedIndex = 1;
             Check(map.Route.SequenceEqual(saved) && map.VisibleLayers.SetEquals(["chest"]), "reabrir paradas e camadas");
             Check(map.Nearby.All(s => s.Layer.Id == "chest"), "resumo segue camadas ativas");
+
+            var rowToDelete = (DockPanel)planner.StopList.Children[0];
+            ((Button)rowToDelete.Children[2]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(map.Route.Count == saved.Length - 1, "excluir parada pelo itinerário");
+            map.Undo();
+            Check(map.Route.SequenceEqual(saved), "desfazer exclusão pelo itinerário");
+
+            planner.Measure(new Size(1280, 800));
+            planner.Arrange(new Rect(0, 0, 1280, 800));
+            planner.UpdateLayout();
+            using var pngMs = new System.IO.MemoryStream();
+            planner.ExportView(pngMs);
+            byte[] pngBytes = pngMs.ToArray();
+            Check(pngBytes.Length > 1000 && pngBytes[0] == 0x89 && pngBytes[1] == (byte)'P' && pngBytes[2] == (byte)'N' && pngBytes[3] == (byte)'G',
+                "exportar PNG da rota");
         }
         finally { folder.Delete(recursive: true); }
     }

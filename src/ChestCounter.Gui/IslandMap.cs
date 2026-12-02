@@ -16,7 +16,10 @@ public sealed partial class IslandMap : FrameworkElement
 {
     private static readonly Typeface LabelFace = new(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
     private static readonly Brush Sea = Ink("#125493"), Navy = Ink("#D40D222D"), Mint = Ink("#87F4D5");
-    private static readonly Pen Edge = Stroke(Navy, 1), Selected = Stroke(Mint, 2);
+    private static readonly Pen Edge = Stroke(Navy, 1), Selected = Stroke(Mint, 2),
+        RouteOutline = Stroke(Navy, 5), ScaleLine = Stroke(Brushes.White, 2);
+    private static readonly Pen OriginRing = Stroke(Ink("#FFE5A2"), 2.5);
+    private static readonly int[] ScaleSteps = [1, 5, 10, 25, 50, 100, 250, 500];
     private readonly BitmapSource _image;
     private readonly BitmapSource _ortho;
     private readonly Dictionary<(int X, int Y), BitmapSource> _tiles = new();
@@ -33,6 +36,8 @@ public sealed partial class IslandMap : FrameworkElement
     private int _handle = -1;
     private bool _dragged;
     private double _radius = 20;
+    private double _lastCorridorRadius = -1;
+    private Pen? _corridorPen;
     internal IslandData Data { get; }
     internal IReadOnlyList<Point> Route => _route;
     internal IReadOnlyCollection<MapSpot> Nearby => _near;
@@ -88,9 +93,6 @@ public sealed partial class IslandMap : FrameworkElement
         var frame = new Rect(World(new(0, 0)), World(new(ActualWidth, ActualHeight)));
         int xMin = Math.Max(2, (int)Math.Floor(frame.Left * 8)), xMax = Math.Min(6, (int)Math.Floor(frame.Right * 8));
         int yMin = Math.Max(2, (int)Math.Floor(frame.Top * 8)), yMax = Math.Min(6, (int)Math.Floor(frame.Bottom * 8));
-        foreach (var key in _tiles.Keys.ToArray())
-            if (key.X < xMin - 1 || key.X > xMax + 1 || key.Y < yMin - 1 || key.Y > yMax + 1)
-                _tiles.Remove(key);
         for (int x = xMin; x <= xMax; x++)
             for (int y = yMin; y <= yMax; y++)
             {
@@ -225,13 +227,21 @@ public sealed partial class IslandMap : FrameworkElement
             double band = Scale * _radius / Data.WidthMeters;
             dc.PushOpacity(.23);
             if (_route.Count == 1) dc.DrawEllipse(Mint, null, Screen(_route[0]), band, band);
-            else dc.DrawGeometry(null, Stroke(Mint, 2 * band), path);
+            else
+            {
+                if (_corridorPen == null || Math.Abs(_lastCorridorRadius - band) > 0.05)
+                {
+                    _lastCorridorRadius = band;
+                    _corridorPen = Stroke(Mint, 2 * band);
+                }
+                dc.DrawGeometry(null, _corridorPen, path);
+            }
             dc.Pop();
         }
         DrawMarkers(dc, bounds, viewport);
         if (_route.Count > 0)
         {
-            dc.DrawGeometry(null, Stroke(Navy, 5), path);
+            dc.DrawGeometry(null, RouteOutline, path);
             dc.DrawGeometry(null, Selected, path);
             for (int i = 0; i < _route.Count; i++)
             {
@@ -251,18 +261,23 @@ public sealed partial class IslandMap : FrameworkElement
                         dc.DrawLine(Selected, mid - heading * 6 - wing, mid);
                     }
                 }
-                dc.DrawEllipse(Navy, i == 0 ? Stroke(Ivory, 2.5) : Selected, p, r, r);
+                dc.DrawEllipse(Navy, i == 0 ? OriginRing : Selected, p, r, r);
                 dc.DrawText(text, new(p.X - text.Width / 2, p.Y - text.Height / 2));
             }
         }
-        double meters = new[] { 1, 5, 10, 25, 50, 100, 250, 500 }.LastOrDefault(m => m / Data.WidthMeters * Scale <= 90, 1);
+        double meters = ScaleSteps.LastOrDefault(m => m / Data.WidthMeters * Scale <= 90, 1);
         double width = meters / Data.WidthMeters * Scale;
         var left = new Point(14, ActualHeight - 14);
         var right = left + new Vector(width, 0);
         dc.DrawRoundedRectangle(Navy, null, new Rect(7, left.Y - 21, Math.Max(50, width + 14), 28), 4, 4);
         dc.DrawText(Label($"{meters} m", 10), new(left.X, left.Y - 19));
-        dc.DrawLine(Stroke(Brushes.White, 2), left, right);
+        dc.DrawLine(ScaleLine, left, right);
+        if (IsKeyboardFocused)
+            dc.DrawRectangle(null, Selected, new Rect(1, 1, Math.Max(0, ActualWidth - 2), Math.Max(0, ActualHeight - 2)));
     }
+    protected override void OnGotKeyboardFocus(KeyboardFocusChangedEventArgs e) { base.OnGotKeyboardFocus(e); InvalidateVisual(); }
+    protected override void OnLostKeyboardFocus(KeyboardFocusChangedEventArgs e) { base.OnLostKeyboardFocus(e); InvalidateVisual(); }
+    protected override void OnLostMouseCapture(MouseEventArgs e) { base.OnLostMouseCapture(e); _handle = -1; _dragged = false; }
     private Marker? _hovered;
     private int HitHandle(Point p) => _route.FindLastIndex(q => (Screen(q) - p).LengthSquared <= 121);
     protected override void OnMouseWheel(MouseWheelEventArgs e) { Zoom(Math.Pow(1.25, e.Delta / 120.0), e.GetPosition(this)); e.Handled = true; }
